@@ -112,9 +112,27 @@ class CausalSelfAttention(nn.Module):
         if cache is not None:
             k, v = cache.update_and_fetch(k, v)
 
-        # MLX fast scaled_dot_product_attention natively supports GQA & "causal" mask
-        mask = "causal" if L > 1 else None
-        out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
+        # For short bf16/fp16 training sequences (e.g. chunk-local decoders L=5 or coarsest L=16),
+        # MLX's fast vector SDPA kernel does not produce logsumexp for VJP.
+        # Explicit GQA causal attention is tiny for L <= 32 and fuses cleanly under mx.compile.
+        if cache is None and L <= 32 and q.dtype != mx.float32:
+            if self.num_kv_heads != self.num_heads:
+                repeats = self.num_heads // self.num_kv_heads
+                k_exp = mx.repeat(k, repeats, axis=1)
+                v_exp = mx.repeat(v, repeats, axis=1)
+            else:
+                k_exp, v_exp = k, v
+            scores = (q @ k_exp.transpose(0, 1, 3, 2)) * self.scale
+            if L > 1:
+                idx = mx.arange(L)
+                causal = idx[:, None] >= idx[None, :]
+                scores = mx.where(causal, scores, mx.array(-1e9, dtype=scores.dtype))
+            weights = mx.softmax(scores.astype(mx.float32), axis=-1).astype(q.dtype)
+            out = weights @ v_exp
+        else:
+            # MLX fast scaled_dot_product_attention natively supports GQA & "causal" mask
+            mask = "causal" if L > 1 else None
+            out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
         out = out.transpose(0, 2, 1, 3).reshape(B, L, self.dim)
         return self.o_proj(out)
 

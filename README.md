@@ -67,7 +67,20 @@ Controlled ablation of recursive consistency weight $\alpha$ in $\mathcal{L} = \
 | **`0.5`** | **3.024** | 0.3232 | **`0.9114`** | **`0.9997`** | 59.4% |
 | `2.0` | 3.069 | 0.2849 | **`0.9999`** | **`1.0000`** | 55.7% |
 
-Adding $\mathcal{L}_{\text{rec}}$ lifts RecGen's level-$(L{-}1)$ latent alignment from `0.680` to `0.911–0.9999` with no token-loss penalty at $\alpha=0.5$.
+### 3. TinyStories GPT-2 BPE Pretraining & Long-Horizon Diagnostics (`v0.3`)
+
+Trained parameter-matched **~34M** models in native `bfloat16` + `mx.compile` on **TinyStoriesV2-GPT4** (`5.7M` GPT-2 BPE tokens, `600` steps × `batch_size=16` × `seq_len=256` = `2.46M` tokens seen, via `scripts/prepare_data.py` & `scripts/pretrain_bpe.py`):
+
+| Model | Params | Train Speed | Val PPL @256 | Val PPL @512 | Val PPL @1024 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **PHOTON (`C=4×4=16×`, $\alpha=0.5$)** | 34.21M | **19,062 tok/s** (`1.33×`) | 50.20 | 49.13 | **48.66** (improves) |
+| **PHOTON (`C=2×2=4×`, $\alpha=0.1$)** | 33.62M | **20,309 tok/s** (`1.42×`) | 55.46 | 52.92 | **51.49** (improves) |
+| **Vanilla LLaMA (8L)** | 31.89M | 14,295 tok/s | **22.32** | **22.94** | 25.09 (+12.4% worse) |
+
+**Key empirical diagnostics from `scripts/eval_long_horizon.py` (256-token rollouts):**
+1. **Context-length extrapolation:** Trained at `seq_len=256`, Vanilla degrades by `+12.4%` PPL at `1024`, while both PHOTON variants *improve* at `512` and `1024` because the coarsest encoder spans only `T / S` RoPE positions.
+2. **Chunk-boundary bottleneck at low token budgets (2.46M tokens):** Per-position loss breakdown on `C=4×4` reveals interior positions (`pos % 4 == 2, 3`) already match Vanilla (`3.20–3.31` vs `3.10`), while chunk boundaries (`pos % 4 == 0`) spike to `5.78` (`PPL 324`), accounting for almost the entire PPL gap. Learning hierarchical cross-chunk semantics from scratch on 50K BPE requires substantially more tokens—directly motivating `v0.4` (distilling pretrained Transformers into PHOTON).
+3. **The $\alpha$ drift vs. alignment trade-off:** Over 256 generated tokens (`temp=0.8`), low $\alpha=0.1$ (`C=2×2`) drifts heavily (`L CosSim: 0.71 → 0.31`, judge PPL `1808` vs `HierGen 391`), whereas $\alpha=0.5$ (`C=4×4`) keeps `RecGen` locked to `HierGen` across all 16 super-chunks (`L-1 CosSim: 0.86 → 0.84`, `L CosSim: 0.98 → 0.97`, judge PPL `119.3 → 98.9` with zero late-horizon degradation).
 
 ---
 
@@ -96,6 +109,15 @@ PYTHONPATH=src python scripts/generate.py --checkpoint checkpoints/run1/photon -
 
 # 5. Run L_rec RecGen-vs-HierGen drift ablation
 PYTHONPATH=src python scripts/eval_drift.py --steps 150 --num-super-chunks 8
+
+# 6. Prepare TinyStories GPT-2 BPE dataset, pretrain ~34M models in bf16, & run long-horizon eval
+uv pip install -e ".[dev,bpe]"
+PYTHONPATH=src python scripts/prepare_data.py --dataset tinystories --tokenizer gpt2
+PYTHONPATH=src python scripts/pretrain_bpe.py --data-dir data/tinystories_gpt2 --steps 600 --dtype bfloat16
+PYTHONPATH=src python scripts/eval_long_horizon.py \
+  --photon-ckpt checkpoints/tinystories_bpe/photon \
+  --vanilla-ckpt checkpoints/tinystories_bpe/vanilla \
+  --data-dir data/tinystories_gpt2
 ```
 
 ## Minimal Usage
@@ -132,7 +154,7 @@ print(out.shape, stats)
 
 - [x] **v0.1** — Multi-level ($L \ge 1$) PHOTON architecture in pure MLX, strict causality tests (`L=1, 2, 3`), `RecGen` & `HierGen`, parameter-matched Vanilla baseline, Apple M5 benchmark suite.
 - [x] **v0.2** — `mx.compile` fused training & `RecGen` decoding (`21.44×` at `B=16, ctx=4096`), `safetensors` checkpoint save/load, CLI generation (`scripts/generate.py`), optional `tiktoken` BPE tokenizer, and `L_rec` drift ablation (`scripts/eval_drift.py`).
-- [ ] **v0.3** — FineWeb-Edu / TinyStories BPE pretraining recipe & long-horizon `RecGen` vs `HierGen` quality/perplexity evaluation.
+- [x] **v0.3** — TinyStories GPT-2 BPE binary memmap pipeline (`scripts/prepare_data.py`), native `bfloat16` pretraining (`scripts/pretrain_bpe.py`), and long-horizon `RecGen` vs `HierGen` extrapolation/drift evaluation (`scripts/eval_long_horizon.py`).
 - [ ] **v0.4** — Experimental **Transformer → PHOTON distillation/conversion pipeline** (adapting small open-weight models like Qwen-0.5B/1.5B into PHOTON + 4-bit MLX quantization).
 - [ ] **v0.5** — Non-text sequence modalities (audio codec tokens, multimodal streams, & long-horizon time-series).
 

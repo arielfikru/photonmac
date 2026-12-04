@@ -274,7 +274,49 @@ def test_compiled_train_step_and_drift():
     assert losses[-1] < losses[0], f"Expected loss to decrease: {losses}"
 
     drift = model.measure_recgen_drift(batch[:, :16], num_super_chunks=3)
+    assert len(drift["mid_latent_cos_sim"]) == 3
     assert len(drift["top_latent_cos_sim"]) == 3
     assert len(drift["token_match_rate"]) == 3
+    assert all(-1.01 <= c <= 1.01 for c in drift["mid_latent_cos_sim"])
     assert all(-1.01 <= c <= 1.01 for c in drift["top_latent_cos_sim"])
     assert all(0.0 <= m <= 1.0 for m in drift["token_match_rate"])
+
+
+def test_bfloat16_training_and_binary_dataset(tmp_path):
+    """Verify bfloat16 VJP backward on short chunk-local decoders and binary memmap dataset."""
+    from photonmac.datasets import (
+        load_binary_dataset,
+        memmap_batch_iterator,
+        prepare_binary_dataset,
+    )
+
+    sample_file = tmp_path / "sample.txt"
+    sample_file.write_text("Once upon a time in Apple Silicon land.\n" * 400, encoding="utf-8")
+    meta = prepare_binary_dataset(
+        sample_file, tmp_path / "bin_ds", tokenizer_name="byte", val_frac=0.1
+    )
+    assert meta["total_tokens"] > 1000
+    tr, va, loaded_meta = load_binary_dataset(tmp_path / "bin_ds")
+    assert loaded_meta["train_tokens"] == len(tr)
+    batch = next(memmap_batch_iterator(tr, batch_size=2, seq_len=32, seed=0))
+    assert batch.shape == (2, 32)
+
+    mx.random.seed(77)
+    cfg = PHOTONConfig(
+        vocab_size=256,
+        dims=(32, 48, 64),
+        chunk_sizes=(4, 4),
+        converter_lengths=(2, 2),
+        encoder_layers=(1, 1),
+        decoder_layers=(1, 1),
+        num_heads=(4, 4, 4),
+        num_kv_heads=(2, 2, 2),
+    )
+    model = PHOTONModel(cfg)
+    model.set_dtype(mx.bfloat16)
+
+    loss, grads = nn.value_and_grad(model, lambda m: m.compute_loss(batch)[0])(model)
+    mx.eval(loss, grads)
+    assert float(loss.item()) > 0.0
+    for k, v in tree_flatten(grads):
+        assert not mx.any(mx.isnan(v)).item(), f"NaN gradient in bf16 for {k}"

@@ -254,15 +254,19 @@ class PHOTONModel(nn.Module):
             pred_chunks = dec_out_flat[:, R_l - 1 : R_l + C_l - 1, :]
             pred_lower = pred_chunks.reshape(B, M_l * C_l, D_lower)
 
-            # Hierarchical reconstruction consistency loss L_rec at level l-1
-            target_lower = (
-                mx.stop_gradient(x_lower) if self.config.detach_rec_target else x_lower
-            )
-            rec_losses.append(
-                _reconstruction_distance(
-                    pred_lower, target_lower, loss_type=self.config.rec_loss_type
+            # Hierarchical reconstruction consistency loss L_rec:
+            # For multi-level models (L >= 2), supervise latent levels l = 2..L only
+            # (level 1 is directly supervised by L_token cross-entropy; adding L_rec at
+            # level 1 conflicts with lm_head and encourages mean-vector collapse).
+            if L == 1 or l > 1:
+                target_lower = (
+                    mx.stop_gradient(x_lower) if self.config.detach_rec_target else x_lower
                 )
-            )
+                rec_losses.append(
+                    _reconstruction_distance(
+                        pred_lower, target_lower, loss_type=self.config.rec_loss_type
+                    )
+                )
 
             x_hat_upper = pred_lower
 
