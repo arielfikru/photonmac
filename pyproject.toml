@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "photonmac"
-version = "0.3.0"
+version = "0.4.0"
 description = "PHOTON (arXiv:2512.20687) from scratch in Apple MLX — hierarchical autoregressive sequence engine for Apple Silicon (text, audio, multimodal, & time-series)"
 requires-python = ">=3.10"
 dependencies = [

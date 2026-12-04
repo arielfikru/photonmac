@@ -320,3 +320,47 @@ def test_bfloat16_training_and_binary_dataset(tmp_path):
     assert float(loss.item()) > 0.0
     for k, v in tree_flatten(grads):
         assert not mx.any(mx.isnan(v)).item(), f"NaN gradient in bf16 for {k}"
+
+
+def test_transplant_distillation_and_4bit_quantization(tmp_path):
+    """Verify Transformer->PHOTON transplant, KL distillation loss, and 4-bit save/load."""
+    from photonmac import (
+        compute_distillation_loss,
+        quantize_model,
+        transplant_transformer_to_photon,
+    )
+
+    mx.random.seed(101)
+    t_cfg = VanillaConfig(vocab_size=128, dim=64, num_layers=4, num_heads=4, num_kv_heads=2)
+    teacher = VanillaTransformer(t_cfg)
+
+    student = transplant_transformer_to_photon(teacher, chunk_sizes=(4,), rec_loss_weight=0.1)
+    # Embeddings must match teacher verbatim right after transplant
+    assert mx.array_equal(student.tok_embeddings.weight, teacher.tok_embeddings.weight).item()
+
+    batch = mx.random.randint(0, 128, (2, 32))
+    loss, metrics = compute_distillation_loss(
+        student, teacher, batch, kl_weight=0.7, kl_temp=2.0, boundary_weight=2.0
+    )
+    mx.eval(loss, metrics)
+    assert float(loss.item()) > 0.0
+    assert float(metrics["kl_loss"].item()) >= 0.0
+
+    # Quantize to 4-bit, save, reload, and verify forward + RecGen match bit-for-bit
+    quantize_model(student, bits=4, group_size=64)
+    q_logits_before = student(batch)
+    mx.eval(q_logits_before)
+
+    q_dir = tmp_path / "photon_q4"
+    student.save_pretrained(q_dir)
+    q_reloaded = PHOTONModel.from_pretrained(q_dir)
+    q_logits_after = q_reloaded(batch)
+    mx.eval(q_logits_after)
+    assert mx.max(mx.abs(q_logits_before - q_logits_after)).item() < 1e-5
+
+    out, stats = q_reloaded.generate_recursive(
+        batch[:, :16], num_new_tokens=16, temperature=0.0, return_cache_stats=True
+    )
+    mx.eval(out)
+    assert out.shape == (2, 32)
+    assert stats["coarsest_kv_len"] == 8  # (16 + 16) / 4 = 8

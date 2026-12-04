@@ -82,6 +82,19 @@ Trained parameter-matched **~34M** models in native `bfloat16` + `mx.compile` on
 2. **Chunk-boundary bottleneck at low token budgets (2.46M tokens):** Per-position loss breakdown on `C=4×4` reveals interior positions (`pos % 4 == 2, 3`) already match Vanilla (`3.20–3.31` vs `3.10`), while chunk boundaries (`pos % 4 == 0`) spike to `5.78` (`PPL 324`), accounting for almost the entire PPL gap. Learning hierarchical cross-chunk semantics from scratch on 50K BPE requires substantially more tokens—directly motivating `v0.4` (distilling pretrained Transformers into PHOTON).
 3. **The $\alpha$ drift vs. alignment trade-off:** Over 256 generated tokens (`temp=0.8`), low $\alpha=0.1$ (`C=2×2`) drifts heavily (`L CosSim: 0.71 → 0.31`, judge PPL `1808` vs `HierGen 391`), whereas $\alpha=0.5$ (`C=4×4`) keeps `RecGen` locked to `HierGen` across all 16 super-chunks (`L-1 CosSim: 0.86 → 0.84`, `L CosSim: 0.98 → 0.97`, judge PPL `119.3 → 98.9` with zero late-horizon degradation).
 
+### 4. Transformer → PHOTON Conversion & 4-Bit MLX Quantization (`v0.4`)
+
+Weight transplanting (embeddings + Transformer blocks + mean-pool chunker / identity converter warm-start) + **Top-128 Sparse KL & boundary-weighted distillation** (`scripts/distill_convert.py`, `400` steps × `batch_size=8` = `0.82M` tokens — **3× fewer tokens** than from-scratch PHOTON's `2.46M` tokens):
+
+| Model (TinyStories GPT-2 BPE) | Disk Size | Val PPL | Boundary Loss (`pos%4==0`) | `B=1` `RecGen` (ctx 2048) | `B=16` `RecGen` (ctx 2048) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Teacher Vanilla (`BF16`, 31.89M) | 60.8 MB | 22.77 | 3.120 | -- | -- |
+| From-Scratch PHOTON (`BF16`, 2.46M tok) | 65.3 MB | 50.20 | 5.781 (`PPL 324`) | -- | -- |
+| **Converted PHOTON (`BF16`, 0.82M tok)** | 63.1 MB | **44.59** | **4.187** (`PPL 65.8`) | 914.7 tok/s | 4,032.1 tok/s |
+| **Converted PHOTON (`Q4`, group 64)** | **17.8 MB** (`3.54×`) | **45.14** (`+0.55`) | **4.195** | **1,447.9 tok/s** (`1.58×`) | **9,682.9 tok/s** (`2.40×`) |
+
+Transplanting + boundary-weighted Top-128 KL slashes chunk-boundary perplexity nearly **5×** (`324 → 65.8`) using 3× fewer tokens, and native 4-bit MLX quantization cuts checkpoint size by `3.54×` while accelerating `RecGen` by `1.58×–2.40×` with only `+0.55` PPL cost.
+
 ---
 
 ## Quickstart
@@ -118,6 +131,12 @@ PYTHONPATH=src python scripts/eval_long_horizon.py \
   --photon-ckpt checkpoints/tinystories_bpe/photon \
   --vanilla-ckpt checkpoints/tinystories_bpe/vanilla \
   --data-dir data/tinystories_gpt2
+
+# 7. Convert pretrained Vanilla -> PHOTON via Top-128 KL distillation + 4-bit MLX quantization
+PYTHONPATH=src python scripts/distill_convert.py \
+  --teacher-ckpt checkpoints/tinystories_bpe/vanilla \
+  --data-dir data/tinystories_gpt2 \
+  --chunk-sizes 4 --converter-lens 4 --steps 400 --quant-bits 4
 ```
 
 ## Minimal Usage
@@ -155,7 +174,7 @@ print(out.shape, stats)
 - [x] **v0.1** — Multi-level ($L \ge 1$) PHOTON architecture in pure MLX, strict causality tests (`L=1, 2, 3`), `RecGen` & `HierGen`, parameter-matched Vanilla baseline, Apple M5 benchmark suite.
 - [x] **v0.2** — `mx.compile` fused training & `RecGen` decoding (`21.44×` at `B=16, ctx=4096`), `safetensors` checkpoint save/load, CLI generation (`scripts/generate.py`), optional `tiktoken` BPE tokenizer, and `L_rec` drift ablation (`scripts/eval_drift.py`).
 - [x] **v0.3** — TinyStories GPT-2 BPE binary memmap pipeline (`scripts/prepare_data.py`), native `bfloat16` pretraining (`scripts/pretrain_bpe.py`), and long-horizon `RecGen` vs `HierGen` extrapolation/drift evaluation (`scripts/eval_long_horizon.py`).
-- [ ] **v0.4** — Experimental **Transformer → PHOTON distillation/conversion pipeline** (adapting small open-weight models like Qwen-0.5B/1.5B into PHOTON + 4-bit MLX quantization).
+- [x] **v0.4** — Experimental **Transformer → PHOTON conversion pipeline** (`src/photonmac/convert.py`, `scripts/distill_convert.py`: weight transplant + Top-128 KL & boundary-weighted distillation) + native **4-bit/8-bit MLX quantization** with automatic `safetensors` checkpoint reload.
 - [ ] **v0.5** — Non-text sequence modalities (audio codec tokens, multimodal streams, & long-horizon time-series).
 
 ---
