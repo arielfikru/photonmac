@@ -4,6 +4,14 @@ Unofficial, from-scratch **Apple MLX** implementation of **PHOTON: Parallel Hier
 
 > **Disclaimer:** Independent open-source research implementation built from the arXiv paper for Apple Silicon (MLX). Not affiliated with or endorsed by Fujitsu.
 
+## Highlights (`v0.5.0` on Apple M5, 16 GB Unified Memory)
+
+- **Text LM (`RecGen` + `mx.compile`):** Up to **`21.44×`** decode throughput speedup and **`21.3×`** smaller KV cache (**`457.2×`** tok/s per MB) at `B=16, ctx=4096`; **`2.76×`** faster training (`59.5k` vs `21.6k tok/s`).
+- **Transformer → PHOTON Conversion & 4-bit MLX:** Weight transplant + Top-128 Sparse KL & boundary-weighted distillation slashes chunk-boundary PPL nearly **`5×`** (`324 → 65.8`) with `3×` fewer tokens; native 4-bit MLX cuts checkpoint size **`3.54×`** (`63.1 MB → 17.8 MB`) while accelerating `RecGen` **`1.58×–2.40×`** (`+0.55` PPL).
+- **Continuous Time-Series (`PHOTONTimeSeries`):** Beats a flat Transformer baseline by **`-27.6%`** on 64-step autoregressive rollout MSE while forecasting **`18.07×`** faster (`395k stp/s`) with **`12.0×`** smaller KV cache.
+- **Multi-Codebook Audio Codec (`PHOTONAudioCodec`):** Synthesizes 4-codebook 50 Hz RVQ audio at **`58.2×` real-time** (`2,908 frames/s`) with only **`576 KB`** KV cache over 46 seconds of context (`94.5%` next-frame accuracy).
+- **Verified Correctness:** `14/14` unit tests verifying strict causality across $L=1, 2, 3$ (text, continuous time-series, and multi-codebook audio), KV-cache parity, `safetensors` round-trip, `mx.compile`, `bfloat16` VJP, and 4-bit quantization.
+
 ---
 
 ## Why PHOTON?
@@ -160,9 +168,10 @@ PYTHONPATH=src python scripts/bench_modalities.py
 
 ## Minimal Usage
 
+### Text / Discrete Tokens (`PHOTONModel` + 4-Bit Quantization)
 ```python
 import mlx.core as mx
-from photonmac import PHOTONConfig, PHOTONModel
+from photonmac import PHOTONConfig, PHOTONModel, quantize_model
 
 cfg = PHOTONConfig(
     vocab_size=256,
@@ -181,9 +190,48 @@ loss, metrics = model.compute_loss(tokens)
 
 # Recursive Generation (RecGen): retains only level-L KV cache
 out, stats = model.generate_recursive(
-    tokens[:, :32], num_new_tokens=32, temperature=0.7, return_cache_stats=True
+    tokens[:, :32], num_new_tokens=32, temperature=0.0, compile_step=True, return_cache_stats=True
 )
-print(out.shape, stats)
+
+# Native 4-bit MLX quantization + safetensors checkpoint
+quantize_model(model, bits=4, group_size=64)
+model.save_pretrained("checkpoints/my_photon_q4")
+reloaded = PHOTONModel.from_pretrained("checkpoints/my_photon_q4")
+```
+
+### Continuous Time-Series & Multi-Codebook Audio Codec
+```python
+import mlx.core as mx
+from photonmac import AudioCodecConfig, PHOTONAudioCodec, PHOTONTimeSeries, TimeSeriesConfig
+
+# 1. Multivariate continuous time-series [B, T, K]
+ts_model = PHOTONTimeSeries(TimeSeriesConfig(num_channels=4, dims=(128, 192, 256), chunk_sizes=(4, 4)))
+history = mx.random.normal((2, 64, 4))
+forecast, ts_stats = ts_model.forecast_recursive(history, horizon=32, return_cache_stats=True)
+
+# 2. Multi-codebook RVQ audio codec [B, T, Q]
+audio_model = PHOTONAudioCodec(AudioCodecConfig(num_codebooks=4, codebook_size=512, dims=(128, 192, 256), chunk_sizes=(4, 4)))
+prompt_frames = mx.random.randint(0, 512, (1, 64, 4))
+synth, audio_stats = audio_model.generate_recursive(prompt_frames, num_new_frames=64, return_cache_stats=True)
+```
+
+## Repository Layout
+
+```text
+photonmac/
+├── src/photonmac/
+│   ├── config.py       # PHOTONConfig & VanillaConfig
+│   ├── layers.py       # GQA CausalSelfAttention (RoPE, KV cache, bf16 short-seq VJP), SwiGLU
+│   ├── photon.py       # ContextChunker, ContextConverter, PHOTONModel (RecGen, HierGen, drift)
+│   ├── baseline.py     # Parameter-matched VanillaTransformer
+│   ├── convert.py      # Weight transplanting & Top-K Sparse KL + boundary-weighted distillation
+│   ├── checkpoint.py   # safetensors save/load + native 4-bit/8-bit MLX quantization
+│   ├── modalities.py   # PHOTONTimeSeries, VanillaTimeSeries, & PHOTONAudioCodec
+│   ├── tokenizer.py    # ByteTokenizer + optional TiktokenBPE
+│   └── datasets.py     # TinyStories / TinyShakespeare downloader & uint16 memmap loader
+├── scripts/            # benchmark_m5, train_compare, generate, eval_drift, prepare_data,
+│                       # pretrain_bpe, eval_long_horizon, distill_convert, bench_modalities
+└── tests/              # 14 unit tests (strict causality, KV parity, checkpoints, bf16, Q4, modalities)
 ```
 
 ---
@@ -195,6 +243,7 @@ print(out.shape, stats)
 - [x] **v0.3** — TinyStories GPT-2 BPE binary memmap pipeline (`scripts/prepare_data.py`), native `bfloat16` pretraining (`scripts/pretrain_bpe.py`), and long-horizon `RecGen` vs `HierGen` extrapolation/drift evaluation (`scripts/eval_long_horizon.py`).
 - [x] **v0.4** — Experimental **Transformer → PHOTON conversion pipeline** (`src/photonmac/convert.py`, `scripts/distill_convert.py`: weight transplant + Top-128 KL & boundary-weighted distillation) + native **4-bit/8-bit MLX quantization** with automatic `safetensors` checkpoint reload.
 - [x] **v0.5** — Non-text sequence modalities (`src/photonmac/modalities.py`, `scripts/bench_modalities.py`): `PHOTONTimeSeries` (`18.07×` faster & `-27.6%` 64-step rollout MSE vs Vanilla) and `PHOTONAudioCodec` (`58.2×` real-time @ 50 Hz RVQ synthesis with `576 KB` KV cache).
+- [ ] **v0.6+** — Direct Hugging Face weight adapter (`Qwen2.5-0.5B` / `SmolLM2-135M` → PHOTON conversion), autoregressive visual VQ-VAE tokenization experiment, and PyPI package release.
 
 ---
 
