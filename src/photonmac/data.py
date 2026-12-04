@@ -1,4 +1,4 @@
-"""Lightweight byte-level tokenizer & corpus loader for photon-lm-mlx experiments."""
+"""Lightweight byte-level tokenizer & corpus loader for photonmac experiments."""
 
 from pathlib import Path
 from typing import Iterator, List, Optional, Tuple

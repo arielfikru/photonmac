@@ -16,15 +16,15 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
 
-from photon_lm_mlx.baseline import VanillaTransformer
-from photon_lm_mlx.config import PHOTONConfig, VanillaConfig
-from photon_lm_mlx.data import (
+from photonmac.baseline import VanillaTransformer
+from photonmac.config import PHOTONConfig, VanillaConfig
+from photonmac.data import (
     ByteTokenizer,
     batch_iterator,
     load_text_corpus,
     make_train_val_split,
 )
-from photon_lm_mlx.photon import PHOTONModel, count_parameters
+from photonmac.photon import PHOTONModel, count_parameters
 
 
 def evaluate_val(model, val_data, batch_size: int, seq_len: int, num_batches: int = 8):

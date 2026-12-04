@@ -1,6 +1,6 @@
-# photon-lm-mlx
+# photonmac
 
-Unofficial, from-scratch **Apple MLX** implementation of **PHOTON: Parallel Hierarchical Operation for Top-down Networks** ([arXiv:2512.20687](https://arxiv.org/abs/2512.20687) — Fujitsu Limited, RIKEN Center for AIP, Institute of Science Tokyo, Tokai University).
+Unofficial, from-scratch **Apple MLX** implementation of **PHOTON: Parallel Hierarchical Operation for Top-down Networks** ([arXiv:2512.20687](https://arxiv.org/abs/2512.20687)) — a general-purpose **hierarchical autoregressive sequence engine** for Apple Silicon (built for text LLMs, audio/speech codec tokens, multimodal/video streams, and long time-series).
 
 > **Disclaimer:** Independent open-source research implementation built from the arXiv paper for Apple Silicon (MLX). Not affiliated with or endorsed by Fujitsu.
 
@@ -69,8 +69,8 @@ Comparing an **11.03M-parameter PHOTON** (`L=2, C=4×4 = 16×` sequence compress
 ## Quickstart
 
 ```bash
-git clone https://github.com/arielfikru/photon-lm-mlx.git
-cd photon-lm-mlx
+git clone https://github.com/arielfikru/photonmac.git
+cd photonmac
 
 # Create environment (Python 3.10–3.12 recommended for MLX)
 uv venv --python 3.12 .venv
@@ -91,7 +91,7 @@ PYTHONPATH=src python scripts/train_compare.py --data-path /path/to/corpus.txt -
 
 ```python
 import mlx.core as mx
-from photon_lm_mlx import PHOTONConfig, PHOTONModel
+from photonmac import PHOTONConfig, PHOTONModel
 
 cfg = PHOTONConfig(
     vocab_size=256,
@@ -123,7 +123,7 @@ print(out.shape, stats)
 - [ ] **v0.2** — `mx.compile` compiled training & `RecGen` decoding steps + checkpoint save/load (`safetensors`).
 - [ ] **v0.3** — BPE tokenizer + FineWeb-Edu / TinyStories training recipe & long-horizon `RecGen` vs `HierGen` quality/drift evaluation.
 - [ ] **v0.4** — Experimental **Transformer → PHOTON distillation/conversion pipeline** (adapting small open-weight models like Qwen-0.5B/1.5B into PHOTON + 4-bit MLX quantization).
-- [ ] **v0.5** — Non-text sequence experiments (audio codec tokens / time-series).
+- [ ] **v0.5** — Non-text sequence modalities (audio codec tokens, multimodal streams, & long-horizon time-series).
 
 ---
 
