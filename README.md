@@ -43,26 +43,31 @@ Comparing an **11.03M-parameter PHOTON** (`L=2, C=4×4 = 16×` sequence compress
 
 ### 1. Inference Throughput & KV-Cache Footprint (`float16`, `gen_tokens=64`)
 
-| Batch (`B`) | Context (`Ctx`) | PHOTON `RecGen` (tok/s) | Vanilla (tok/s) | Speedup | PHOTON KV | Vanilla KV | KV Compression | `(tok/s)/MB` Ratio |
+| Batch (`B`) | Context (`Ctx`) | PHOTON `RecGen` (`mx.compile`) | Vanilla (tok/s) | Speedup | PHOTON KV | Vanilla KV | KV Compression | `(tok/s)/MB` Ratio |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 1 | 512 | **2,655.7** | 343.6 | **7.73×** | 0.11 MB | 2.25 MB | **21.3×** | **164.6×** |
-| 1 | 2048 | **3,648.8** | 399.2 | **9.14×** | 0.39 MB | 8.25 MB | **21.3×** | **194.9×** |
-| 1 | 4096 | **917.9** | 258.5 | **3.55×** | 0.76 MB | 16.25 MB | **21.3×** | **75.7×** |
-| 8 | 2048 | **7,411.1** | 723.2 | **10.25×** | 3.09 MB | 65.97 MB | **21.3×** | **218.5×** |
-| 16 | 2048 | **11,002.8** | 1,220.6 | **9.01×** | 6.19 MB | 131.94 MB | **21.3×** | **192.2×** |
-| **16** | **4096** | **7,138.3** | **461.2** | **15.48×** | **12.19 MB** | **259.94 MB** | **21.3×** | **330.1×** |
-| 32 | 2048 | **14,213.5** | 1,662.5 | **8.55×** | 12.38 MB | 263.88 MB | **21.3×** | **182.3×** |
+| 1 | 512 | **1,578.6** | 600.2 | **2.63×** | 0.11 MB | 2.25 MB | **21.3×** | **56.0×** |
+| 1 | 2048 | **1,996.9** | 418.5 | **4.77×** | 0.39 MB | 8.25 MB | **21.3×** | **101.7×** |
+| 1 | 4096 | **1,369.3** | 278.1 | **4.92×** | 0.76 MB | 16.25 MB | **21.3×** | **105.0×** |
+| 8 | 2048 | **9,963.6** | 799.3 | **12.46×** | 3.09 MB | 65.97 MB | **21.3×** | **265.8×** |
+| 16 | 2048 | **9,450.7** | 1,200.1 | **7.88×** | 6.19 MB | 131.94 MB | **21.3×** | **167.9×** |
+| **16** | **4096** | **11,622.5** | **542.1** | **21.44×** | **12.19 MB** | **259.94 MB** | **21.3×** | **457.2×** |
+| 32 | 2048 | **10,931.5** | 1,479.9 | **7.39×** | 12.38 MB | 263.88 MB | **21.3×** | **157.5×** |
 
-*(Measured end-to-end including prompt prefill + 64 generated tokens via `scripts/benchmark_m5.py`. Note: `RecGen` uses uncompiled Python loops in v0.1; `mx.compile` will push throughput further.)*
+*(Measured end-to-end including prompt prefill + 64 generated tokens via `scripts/benchmark_m5.py --dtype float16 --gen-tokens 64 --compile`.)*
 
-### 2. From-Scratch Training Sanity Check (`200` steps, byte-level `1.5 MB` corpus, `seq_len=256`, `batch_size=16`)
+### 2. Training Speed (`mx.compile`) & `L_rec` Drift Ablation
 
-| Model | Params | Val Token Loss | Val PPL | Avg Train Speed | Wall Time |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **PHOTON (`L=2, C=4×4`)** | 11.03M | **2.7039** | **14.94** | **37,967 tok/s** (**2.46×**) | **21.6s** |
-| **Vanilla Transformer** | 12.69M | 2.9026 | 18.22 | 15,404 tok/s | 53.2s |
+With `mx.compile` fused training steps (`scripts/train_compare.py`, `batch_size=16, seq_len=256`), PHOTON (11.03M) trains at **59,473 tok/s** vs **21,551 tok/s** for Vanilla (12.69M) on Apple M5 (**2.76× faster**).
 
-*(Evaluated identically on `tokens[:, 1:]` for apples-to-apples next-token cross-entropy; full long-horizon pretraining benchmarks on BPE/FineWeb-Edu are on the roadmap.)*
+Controlled ablation of recursive consistency weight $\alpha$ in $\mathcal{L} = \mathcal{L}_{\text{token}} + \alpha \mathcal{L}_{\text{rec}}$ (`scripts/eval_drift.py`, 128 generated tokens, `temperature=0.8`):
+
+| $\alpha$ (`rec_loss_weight`) | Val Token Loss | Val $\mathcal{L}_{\text{rec}}$ | Level $L{-}1$ Latent CosSim | Level $L$ Latent CosSim | Distinct Tokens |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| `0.0` (no $\mathcal{L}_{\text{rec}}$) | 3.058 | 0.4744 | `0.6803` | `0.9644` | 57.6% |
+| **`0.5`** | **3.024** | 0.3232 | **`0.9114`** | **`0.9997`** | 59.4% |
+| `2.0` | 3.069 | 0.2849 | **`0.9999`** | **`1.0000`** | 55.7% |
+
+Adding $\mathcal{L}_{\text{rec}}$ lifts RecGen's level-$(L{-}1)$ latent alignment from `0.680` to `0.911–0.9999` with no token-loss penalty at $\alpha=0.5$.
 
 ---
 
@@ -77,14 +82,20 @@ uv venv --python 3.12 .venv
 source .venv/bin/activate
 uv pip install -e ".[dev]"
 
-# 1. Verify strict causality (L=1, L=2, L=3), KV-cache parity, RecGen/HierGen, & gradients
-PYTHONPATH=src pytest -v tests/
+# 1. Verify strict causality (L=1, L=2, L=3), KV-cache parity, checkpoints, mx.compile, & drift
+PYTHONPATH=src python -m pytest -v tests/
 
-# 2. Benchmark throughput & KV-cache memory on Apple Silicon
-PYTHONPATH=src python scripts/benchmark_m5.py --dtype float16 --gen-tokens 64
+# 2. Benchmark compiled RecGen throughput & KV-cache memory on Apple Silicon
+PYTHONPATH=src python scripts/benchmark_m5.py --dtype float16 --gen-tokens 64 --compile
 
-# 3. Train PHOTON vs Vanilla Transformer on your own text file or folder
-PYTHONPATH=src python scripts/train_compare.py --data-path /path/to/corpus.txt --steps 500
+# 3. Train PHOTON vs Vanilla with mx.compile & save safetensors checkpoints
+PYTHONPATH=src python scripts/train_compare.py --data-path /path/to/corpus.txt --steps 500 --save-dir checkpoints/run1
+
+# 4. Generate from a saved checkpoint via compiled RecGen or HierGen
+PYTHONPATH=src python scripts/generate.py --checkpoint checkpoints/run1/photon --prompt "Hello" --mode recgen --compile
+
+# 5. Run L_rec RecGen-vs-HierGen drift ablation
+PYTHONPATH=src python scripts/eval_drift.py --steps 150 --num-super-chunks 8
 ```
 
 ## Minimal Usage
@@ -120,8 +131,8 @@ print(out.shape, stats)
 ## Roadmap
 
 - [x] **v0.1** — Multi-level ($L \ge 1$) PHOTON architecture in pure MLX, strict causality tests (`L=1, 2, 3`), `RecGen` & `HierGen`, parameter-matched Vanilla baseline, Apple M5 benchmark suite.
-- [ ] **v0.2** — `mx.compile` compiled training & `RecGen` decoding steps + checkpoint save/load (`safetensors`).
-- [ ] **v0.3** — BPE tokenizer + FineWeb-Edu / TinyStories training recipe & long-horizon `RecGen` vs `HierGen` quality/drift evaluation.
+- [x] **v0.2** — `mx.compile` fused training & `RecGen` decoding (`21.44×` at `B=16, ctx=4096`), `safetensors` checkpoint save/load, CLI generation (`scripts/generate.py`), optional `tiktoken` BPE tokenizer, and `L_rec` drift ablation (`scripts/eval_drift.py`).
+- [ ] **v0.3** — FineWeb-Edu / TinyStories BPE pretraining recipe & long-horizon `RecGen` vs `HierGen` quality/perplexity evaluation.
 - [ ] **v0.4** — Experimental **Transformer → PHOTON distillation/conversion pipeline** (adapting small open-weight models like Qwen-0.5B/1.5B into PHOTON + 4-bit MLX quantization).
 - [ ] **v0.5** — Non-text sequence modalities (audio codec tokens, multimodal streams, & long-horizon time-series).
 

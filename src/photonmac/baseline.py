@@ -1,10 +1,12 @@
 """Parameter-matched Vanilla LLaMA-style Transformer baseline in Apple MLX."""
 
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple, Union
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from .checkpoint import load_checkpoint, save_checkpoint
 from .config import VanillaConfig
 from .layers import CausalTransformerStack, KVCache
 from .photon import _sample_token
@@ -29,6 +31,15 @@ class VanillaTransformer(nn.Module):
             self.lm_head = nn.Linear(config.dim, config.vocab_size, bias=False)
         else:
             self.lm_head = None
+
+    def save_pretrained(
+        self, save_dir: Union[str, Path], metadata: Optional[dict] = None
+    ) -> Path:
+        return save_checkpoint(self, save_dir, metadata=metadata)
+
+    @classmethod
+    def from_pretrained(cls, load_dir: Union[str, Path]) -> "VanillaTransformer":
+        return load_checkpoint(cls, load_dir)
 
     def project_logits(self, hidden: mx.array) -> mx.array:
         if self.lm_head is not None:

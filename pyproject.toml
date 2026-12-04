@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "photonmac"
-version = "0.1.0"
+version = "0.2.0"
 description = "PHOTON (arXiv:2512.20687) from scratch in Apple MLX — hierarchical autoregressive sequence engine for Apple Silicon (text, audio, multimodal, & time-series)"
 requires-python = ">=3.10"
 dependencies = [
@@ -14,6 +14,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0.0"]
+bpe = ["tiktoken>=0.7.0"]
 
 [project.urls]
 Homepage = "https://github.com/arielfikru/photonmac"

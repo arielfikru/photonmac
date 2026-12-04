@@ -18,17 +18,32 @@ from photonmac.config import PHOTONConfig, VanillaConfig
 from photonmac.photon import PHOTONModel, count_parameters
 
 
-def benchmark_photon(model: PHOTONModel, batch_size: int, prompt_len: int, gen_tokens: int):
+def benchmark_photon(
+    model: PHOTONModel,
+    batch_size: int,
+    prompt_len: int,
+    gen_tokens: int,
+    compile_step: bool = False,
+):
     prompt = mx.random.randint(0, model.config.vocab_size, (batch_size, prompt_len))
     mx.eval(prompt)
 
     # Warmup
-    out, _ = model.generate_recursive(prompt, num_new_tokens=model.config.total_compression, return_cache_stats=True)
+    out, _ = model.generate_recursive(
+        prompt,
+        num_new_tokens=model.config.total_compression,
+        return_cache_stats=True,
+        compile_step=compile_step,
+    )
     mx.eval(out)
 
     t0 = time.perf_counter()
     out, stats = model.generate_recursive(
-        prompt, num_new_tokens=gen_tokens, temperature=0.0, return_cache_stats=True
+        prompt,
+        num_new_tokens=gen_tokens,
+        temperature=0.0,
+        return_cache_stats=True,
+        compile_step=compile_step,
     )
     mx.eval(out)
     dt = time.perf_counter() - t0
@@ -60,6 +75,7 @@ def main():
     parser = argparse.ArgumentParser(description="Benchmark PHOTON vs Vanilla on Apple M5")
     parser.add_argument("--gen-tokens", type=int, default=64)
     parser.add_argument("--dtype", type=str, default="float16", choices=["float16", "bfloat16", "float32"])
+    parser.add_argument("--compile", action="store_true", help="Compile PHOTON RecGen top-down step with mx.compile")
     args = parser.parse_args()
 
     dtype = getattr(mx, args.dtype)
@@ -89,7 +105,10 @@ def main():
     vanilla.set_dtype(dtype)
     mx.eval(photon.parameters(), vanilla.parameters())
 
-    print(f"Device: {mx.default_device()} | dtype: {args.dtype} | gen_tokens: {args.gen_tokens}")
+    print(
+        f"Device: {mx.default_device()} | dtype: {args.dtype} | "
+        f"gen_tokens: {args.gen_tokens} | compile_recgen: {args.compile}"
+    )
     print(f"PHOTON  params: {count_parameters(photon)/1e6:.2f}M (L=2, C=4x4 -> 16x seq compression)")
     print(f"Vanilla params: {count_parameters(vanilla)/1e6:.2f}M (flat 8-layer LLaMA)")
 
@@ -110,7 +129,7 @@ def main():
     print("-" * 108)
 
     for B, ctx in grid:
-        p_tok_s, p_kv, _ = benchmark_photon(photon, B, ctx, args.gen_tokens)
+        p_tok_s, p_kv, _ = benchmark_photon(photon, B, ctx, args.gen_tokens, compile_step=args.compile)
         v_tok_s, v_kv, _ = benchmark_vanilla(vanilla, B, ctx, args.gen_tokens)
         speedup = p_tok_s / max(v_tok_s, 1e-9)
         kv_ratio = v_kv / max(p_kv, 1e-9)

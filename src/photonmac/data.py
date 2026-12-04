@@ -1,4 +1,4 @@
-"""Lightweight byte-level tokenizer & corpus loader for photonmac experiments."""
+"""Corpus loading and batching utilities supporting byte-level and BPE tokenizers."""
 
 from pathlib import Path
 from typing import Iterator, List, Optional, Tuple
@@ -6,31 +6,10 @@ from typing import Iterator, List, Optional, Tuple
 import mlx.core as mx
 import numpy as np
 
-
-class ByteTokenizer:
-    """Zero-dependency UTF-8 byte-level tokenizer (vocab_size = 256)."""
-
-    vocab_size: int = 256
-
-    @staticmethod
-    def encode(text: str) -> List[int]:
-        return list(text.encode("utf-8"))
-
-    @staticmethod
-    def decode(ids: List[int]) -> str:
-        return bytes([int(i) % 256 for i in ids]).decode("utf-8", errors="replace")
+from .tokenizer import ByteTokenizer, Tokenizer, get_tokenizer
 
 
-def load_text_corpus(
-    data_path: Optional[str] = None,
-    max_bytes: int = 1_500_000,
-) -> np.ndarray:
-    """Load UTF-8 bytes from a file/directory, or fall back to repository sources / synthetic text.
-
-    Args:
-        data_path: Optional path to a text file or directory of `.txt`/`.md`/`.py` files.
-        max_bytes: Maximum number of bytes to load.
-    """
+def _read_raw_text(data_path: Optional[str] = None, max_bytes: int = 1_500_000) -> bytes:
     chunks: List[bytes] = []
     total = 0
 
@@ -58,7 +37,6 @@ def load_text_corpus(
                 if total >= max_bytes:
                     break
     else:
-        # Default: read this repository's own source/docs for zero-download smoke training
         repo_root = Path(__file__).resolve().parents[2]
         for ext in ("*.py", "*.md"):
             for path in sorted(repo_root.rglob(ext)):
@@ -76,7 +54,6 @@ def load_text_corpus(
                 break
 
     if total < 65_536:
-        # Repeat collected text or fallback structured corpus to ensure enough training sequences
         if chunks:
             base = b"".join(chunks)
             reps = (131_072 // max(len(base), 1)) + 1
@@ -90,8 +67,20 @@ def load_text_corpus(
             )
             chunks.append(paragraph * 600)
 
-    joined = b"".join(chunks)[:max_bytes]
-    return np.frombuffer(joined, dtype=np.uint8).astype(np.int32)
+    return b"".join(chunks)[:max_bytes]
+
+
+def load_text_corpus(
+    data_path: Optional[str] = None,
+    max_bytes: int = 1_500_000,
+    tokenizer: Optional[Tokenizer] = None,
+) -> np.ndarray:
+    """Load and tokenize a text file or directory into a 1D int32 numpy array."""
+    raw = _read_raw_text(data_path=data_path, max_bytes=max_bytes)
+    if tokenizer is None or isinstance(tokenizer, ByteTokenizer):
+        return np.frombuffer(raw, dtype=np.uint8).astype(np.int32)
+    text = raw.decode("utf-8", errors="replace")
+    return np.asarray(tokenizer.encode(text), dtype=np.int32)
 
 
 def make_train_val_split(
@@ -115,3 +104,13 @@ def batch_iterator(
         starts = rng.integers(0, max_start, size=batch_size)
         batch = np.stack([data[s : s + seq_len] for s in starts], axis=0)
         yield mx.array(batch, dtype=mx.int32)
+
+
+__all__ = [
+    "ByteTokenizer",
+    "Tokenizer",
+    "batch_iterator",
+    "get_tokenizer",
+    "load_text_corpus",
+    "make_train_val_split",
+]

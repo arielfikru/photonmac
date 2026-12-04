@@ -1,30 +1,30 @@
 """Train PHOTON vs parameter-matched Vanilla Transformer from scratch on Apple MLX.
 
-Compares:
-  - Parameter count
-  - Training speed (tokens/sec on Apple M5)
-  - Validation token cross-entropy loss & perplexity (apples-to-apples on tokens[:, 1:])
-  - Hierarchical reconstruction consistency loss (L_rec)
-  - Sample text continuation via RecGen vs HierGen
+Supports:
+  - `--compile`: `mx.compile` fused training step
+  - `--save-dir`: save safetensors checkpoints for both models
+  - `--tokenizer`: `byte` (default, 0 deps) or tiktoken BPE (`gpt2`, `cl100k_base`, etc.)
 """
 
 import argparse
 import math
 import time
+from functools import partial
+from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
 
-from photonmac.baseline import VanillaTransformer
-from photonmac.config import PHOTONConfig, VanillaConfig
-from photonmac.data import (
-    ByteTokenizer,
-    batch_iterator,
-    load_text_corpus,
-    make_train_val_split,
+from photonmac import (
+    PHOTONConfig,
+    PHOTONModel,
+    VanillaConfig,
+    VanillaTransformer,
+    count_parameters,
+    get_tokenizer,
 )
-from photonmac.photon import PHOTONModel, count_parameters
+from photonmac.data import batch_iterator, load_text_corpus, make_train_val_split
 
 
 def evaluate_val(model, val_data, batch_size: int, seq_len: int, num_batches: int = 8):
@@ -53,35 +53,49 @@ def train_model(
     seq_len: int,
     lr: float,
     log_every: int,
+    use_compile: bool = True,
 ):
     n_params = count_parameters(model)
-    print(f"\n=== Training {name} ({n_params / 1e6:.2f}M params) on {mx.default_device()} ===")
+    mode_tag = "mx.compile" if use_compile else "eager"
+    print(
+        f"\n=== Training {name} ({n_params / 1e6:.2f}M params, {mode_tag}) "
+        f"on {mx.default_device()} ==="
+    )
 
     schedule = optim.cosine_decay(lr, steps, end=lr * 0.1)
     optimizer = optim.AdamW(learning_rate=schedule, weight_decay=0.01)
+    optimizer.init(model.trainable_parameters())
 
     def loss_fn(m, batch):
         loss, metrics = m.compute_loss(batch)
         return loss, metrics
 
     loss_and_grad = nn.value_and_grad(model, loss_fn)
+    state = [model.state, optimizer.state]
+
+    def _raw_step(batch):
+        (loss, metrics), grads = loss_and_grad(model, batch)
+        grads, _ = optim.clip_grad_norm(grads, max_norm=1.0)
+        optimizer.update(model, grads)
+        return loss, metrics
+
+    step_fn = (
+        partial(mx.compile, inputs=state, outputs=state)(_raw_step)
+        if use_compile
+        else _raw_step
+    )
+
     it = batch_iterator(train_data, batch_size=batch_size, seq_len=seq_len, seed=42)
 
     # Warmup step (compile Metal graphs)
-    warm_batch = next(it)
-    (loss, metrics), grads = loss_and_grad(model, warm_batch)
-    grads, _ = optim.clip_grad_norm(grads, max_norm=1.0)
-    optimizer.update(model, grads)
-    mx.eval(model.parameters(), optimizer.state, loss)
+    warm_loss, _ = step_fn(next(it))
+    mx.eval(state, warm_loss)
 
     t0 = time.perf_counter()
     tokens_seen = 0
     for step in range(1, steps + 1):
-        batch = next(it)
-        (loss, metrics), grads = loss_and_grad(model, batch)
-        grads, _ = optim.clip_grad_norm(grads, max_norm=1.0)
-        optimizer.update(model, grads)
-        mx.eval(model.parameters(), optimizer.state, metrics)
+        loss, metrics = step_fn(next(it))
+        mx.eval(state, metrics)
         tokens_seen += batch_size * seq_len
 
         if step % log_every == 0 or step == steps:
@@ -94,8 +108,8 @@ def train_model(
                 else ""
             )
             print(
-                f"  step {step:4d}/{steps} | tok_loss={tok_loss:.4f} (ppl={math.exp(min(tok_loss, 20)):6.2f})"
-                f"{rec_str} | {tok_s:,.0f} tok/s"
+                f"  step {step:4d}/{steps} | tok_loss={tok_loss:.4f} "
+                f"(ppl={math.exp(min(tok_loss, 20)):6.2f}){rec_str} | {tok_s:,.0f} tok/s"
             )
 
     total_time = time.perf_counter() - t0
@@ -118,26 +132,31 @@ def train_model(
 def main():
     parser = argparse.ArgumentParser(description="Train PHOTON vs Vanilla Transformer in MLX")
     parser.add_argument("--data-path", type=str, default=None, help="Path to text file or directory")
+    parser.add_argument("--tokenizer", type=str, default="byte", help="byte, gpt2, cl100k_base, ...")
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--seq-len", type=int, default=256)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--log-every", type=int, default=50)
+    parser.add_argument("--no-compile", action="store_true", help="Disable mx.compile training step")
+    parser.add_argument("--save-dir", type=str, default=None, help="Directory to save checkpoints")
     args = parser.parse_args()
 
-    corpus = load_text_corpus(data_path=args.data_path)
+    tok = get_tokenizer(args.tokenizer)
+    corpus = load_text_corpus(data_path=args.data_path, tokenizer=tok)
     train_data, val_data = make_train_val_split(corpus, val_frac=0.1)
     print(
-        f"Loaded corpus: {len(corpus):,} bytes "
+        f"Loaded corpus ({tok.name}, vocab={tok.vocab_size}): {len(corpus):,} tokens "
         f"(train={len(train_data):,}, val={len(val_data):,})"
     )
 
-    # Parameter-matched configs (~12M params each)
+    use_compile = not args.no_compile
+
     mx.random.seed(42)
     photon_cfg = PHOTONConfig(
-        vocab_size=256,
+        vocab_size=tok.vocab_size,
         dims=(192, 256, 384),
-        chunk_sizes=(4, 4),          # 16x total KV compression at coarsest level!
+        chunk_sizes=(4, 4),
         converter_lengths=(2, 2),
         encoder_layers=(2, 4),
         decoder_layers=(2, 2),
@@ -150,7 +169,7 @@ def main():
 
     mx.random.seed(42)
     vanilla_cfg = VanillaConfig(
-        vocab_size=256,
+        vocab_size=tok.vocab_size,
         dim=384,
         num_layers=8,
         num_heads=6,
@@ -168,6 +187,7 @@ def main():
         args.seq_len,
         args.lr,
         args.log_every,
+        use_compile=use_compile,
     )
     res_v = train_model(
         "Vanilla Transformer",
@@ -179,18 +199,14 @@ def main():
         args.seq_len,
         args.lr,
         args.log_every,
+        use_compile=use_compile,
     )
 
-    print("\n=== Sample Generation (PHOTON RecGen vs HierGen) ===")
-    prompt_text = "class PHOTONModel(nn.Module):\n    \"\"\"Multi-level PHOTON hierarchical"
-    prompt_ids = mx.array([ByteTokenizer.encode(prompt_text)], dtype=mx.int32)
-    rec_ids = photon.generate_recursive(prompt_ids, num_new_tokens=96, temperature=0.7, top_k=20)
-    hier_ids = photon.generate_hierarchical(prompt_ids, num_new_tokens=96, temperature=0.7, top_k=20)
-    mx.eval(rec_ids, hier_ids)
-
-    print("Prompt :", repr(prompt_text))
-    print("RecGen :", repr(ByteTokenizer.decode(rec_ids[0].tolist()[len(prompt_ids[0]):])))
-    print("HierGen:", repr(ByteTokenizer.decode(hier_ids[0].tolist()[len(prompt_ids[0]):])))
+    if args.save_dir is not None:
+        base = Path(args.save_dir)
+        photon.save_pretrained(base / "photon", metadata={"tokenizer": tok.name})
+        vanilla.save_pretrained(base / "vanilla", metadata={"tokenizer": tok.name})
+        print(f"\nSaved checkpoints to {base / 'photon'} and {base / 'vanilla'}")
 
     print("\n=== Summary ===")
     print(

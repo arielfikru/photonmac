@@ -171,3 +171,110 @@ def test_vanilla_baseline_parity():
     assert out.shape == (2, 20)
     assert stats["kv_len"] == 19  # prefill 12 + 7 cached steps before final token
     assert count_parameters(model) > 0
+
+
+def test_checkpoint_roundtrip(tmp_path):
+    """Saved safetensors checkpoint reloads with identical logits for PHOTON and Vanilla."""
+    mx.random.seed(21)
+    p_cfg = PHOTONConfig(
+        vocab_size=64,
+        dims=(32, 48, 64),
+        chunk_sizes=(4, 4),
+        converter_lengths=(2, 2),
+        encoder_layers=(1, 2),
+        decoder_layers=(1, 1),
+        num_heads=(4, 4, 4),
+        num_kv_heads=(2, 2, 2),
+    )
+    p_model = PHOTONModel(p_cfg)
+    x = mx.random.randint(0, 64, (2, 32))
+    logits_before = p_model(x)
+    mx.eval(logits_before)
+
+    p_dir = tmp_path / "photon_ckpt"
+    p_model.save_pretrained(p_dir, metadata={"note": "test"})
+    p_reloaded = PHOTONModel.from_pretrained(p_dir)
+    logits_after = p_reloaded(x)
+    mx.eval(logits_after)
+    assert mx.max(mx.abs(logits_before - logits_after)).item() < 1e-6
+
+    v_cfg = VanillaConfig(vocab_size=64, dim=48, num_layers=2, num_heads=4, num_kv_heads=2)
+    v_model = VanillaTransformer(v_cfg)
+    v_before = v_model(x)
+    mx.eval(v_before)
+    v_dir = tmp_path / "vanilla_ckpt"
+    v_model.save_pretrained(v_dir)
+    v_reloaded = VanillaTransformer.from_pretrained(v_dir)
+    v_after = v_reloaded(x)
+    mx.eval(v_after)
+    assert mx.max(mx.abs(v_before - v_after)).item() < 1e-6
+
+
+def test_compiled_recgen_matches_eager():
+    """mx.compile RecGen top-down step matches eager greedy RecGen token-for-token."""
+    mx.random.seed(55)
+    cfg = PHOTONConfig(
+        vocab_size=64,
+        dims=(32, 48, 64),
+        chunk_sizes=(4, 4),
+        converter_lengths=(2, 2),
+        encoder_layers=(1, 2),
+        decoder_layers=(1, 1),
+        num_heads=(4, 4, 4),
+        num_kv_heads=(2, 2, 2),
+    )
+    model = PHOTONModel(cfg)
+    prompt = mx.random.randint(0, 64, (2, 32))
+
+    eager = model.generate_recursive(prompt, num_new_tokens=32, temperature=0.0, compile_step=False)
+    compiled = model.generate_recursive(prompt, num_new_tokens=32, temperature=0.0, compile_step=True)
+    mx.eval(eager, compiled)
+    assert mx.array_equal(eager, compiled).item()
+
+
+def test_compiled_train_step_and_drift():
+    """mx.compile training step runs cleanly and measure_recgen_drift returns valid metrics."""
+    from functools import partial
+    import mlx.optimizers as optim
+    from photonmac import get_tokenizer
+
+    tok = get_tokenizer("byte")
+    sample = "hello photonmac 🚀"
+    assert tok.decode(tok.encode(sample)) == sample
+
+    mx.random.seed(33)
+    cfg = PHOTONConfig(
+        vocab_size=64,
+        dims=(32, 48, 64),
+        chunk_sizes=(4, 4),
+        converter_lengths=(2, 2),
+        encoder_layers=(1, 1),
+        decoder_layers=(1, 1),
+        num_heads=(4, 4, 4),
+        num_kv_heads=(2, 2, 2),
+    )
+    model = PHOTONModel(cfg)
+    optimizer = optim.AdamW(learning_rate=3e-3)
+    optimizer.init(model.trainable_parameters())
+    loss_and_grad = nn.value_and_grad(model, lambda m, b: m.compute_loss(b))
+    state = [model.state, optimizer.state]
+
+    @partial(mx.compile, inputs=state, outputs=state)
+    def step(batch):
+        (loss, _), grads = loss_and_grad(model, batch)
+        optimizer.update(model, grads)
+        return loss
+
+    batch = mx.random.randint(0, 64, (2, 32))
+    losses = []
+    for _ in range(5):
+        l = step(batch)
+        mx.eval(state, l)
+        losses.append(float(l.item()))
+    assert losses[-1] < losses[0], f"Expected loss to decrease: {losses}"
+
+    drift = model.measure_recgen_drift(batch[:, :16], num_super_chunks=3)
+    assert len(drift["top_latent_cos_sim"]) == 3
+    assert len(drift["token_match_rate"]) == 3
+    assert all(-1.01 <= c <= 1.01 for c in drift["top_latent_cos_sim"])
+    assert all(0.0 <= m <= 1.0 for m in drift["token_match_rate"])

@@ -11,11 +11,14 @@ Faithful from-scratch implementation of arXiv:2512.20687:
          teacher-forced distribution alignment.
 """
 
-from typing import Dict, List, Optional, Tuple
+from functools import partial
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple, Union
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from .checkpoint import load_checkpoint, save_checkpoint
 from .config import PHOTONConfig
 from .layers import CausalTransformerStack, KVCache
 
@@ -157,6 +160,19 @@ class PHOTONModel(nn.Module):
             self.lm_head = nn.Linear(config.dims[0], config.vocab_size, bias=False)
         else:
             self.lm_head = None
+
+        self._compiled_top_down_greedy = None
+
+    def save_pretrained(
+        self, save_dir: Union[str, Path], metadata: Optional[dict] = None
+    ) -> Path:
+        """Save config.json and model.safetensors to `save_dir`."""
+        return save_checkpoint(self, save_dir, metadata=metadata)
+
+    @classmethod
+    def from_pretrained(cls, load_dir: Union[str, Path]) -> "PHOTONModel":
+        """Load a PHOTONModel from a checkpoint directory."""
+        return load_checkpoint(cls, load_dir)
 
     def project_logits(self, hidden: mx.array) -> mx.array:
         if self.lm_head is not None:
@@ -369,6 +385,60 @@ class PHOTONModel(nn.Module):
         hiddens_out = mx.concatenate(hiddens, axis=1)  # [N, C_1, D_0]
         return tokens_out, hiddens_out
 
+    def _top_down_super_chunk(
+        self,
+        top_latent: mx.array,
+        temperature: float = 0.0,
+        top_k: int = 0,
+        return_children: bool = False,
+    ):
+        """Expand 1 coarsest latent [B, 1, D_L] -> (tokens [B, S], next_a_top [B, 1, D_L]).
+
+        Every operation inside has static local shapes bounded by (R_l + C_l),
+        making it ideal for `mx.compile` kernel fusion during RecGen.
+        """
+        B = top_latent.shape[0]
+        S = self.config.total_compression
+        L = self.config.num_levels
+
+        curr_cond = top_latent  # [B, 1, D_L]
+        top_children: Optional[mx.array] = None
+
+        # Descend latent levels L -> 2 (generating chunks in parallel!)
+        for l in range(L, 1, -1):
+            latents_lower = self._decode_latent_level(l - 1, curr_cond)
+            if l == L:
+                top_children = latents_lower
+            N_prev, C_l, D_lower = latents_lower.shape
+            curr_cond = latents_lower.reshape(N_prev * C_l, 1, D_lower)
+
+        # Decode all token chunks at level 1 in parallel!
+        toks_flat, hiddens_flat = self._decode_token_level(
+            curr_cond, temperature=temperature, top_k=top_k
+        )
+        super_chunk_tokens = toks_flat.reshape(B, S)
+
+        if L > 1:
+            assert top_children is not None
+            children = top_children
+            a_top = self.chunkers[L - 1](children)  # [B, 1, D_L]
+        else:
+            children = hiddens_flat
+            a_top = self.chunkers[0](children)  # [B, 1, D_1]
+        if return_children:
+            return super_chunk_tokens, a_top, children
+        return super_chunk_tokens, a_top
+
+    def _get_compiled_top_down_greedy(self):
+        if self._compiled_top_down_greedy is None:
+
+            @partial(mx.compile, inputs=self.state)
+            def _fn(top_latent: mx.array):
+                return self._top_down_super_chunk(top_latent, temperature=0.0, top_k=0)
+
+            self._compiled_top_down_greedy = _fn
+        return self._compiled_top_down_greedy
+
     def generate_recursive(
         self,
         prompt: mx.array,
@@ -376,11 +446,14 @@ class PHOTONModel(nn.Module):
         temperature: float = 0.0,
         top_k: int = 0,
         return_cache_stats: bool = False,
+        compile_step: bool = False,
     ):
         """Recursive Generation (RecGen): zero bottom-up re-encoding of lower levels.
 
         Each outer step produces S = prod(C_l) tokens in parallel across lower chunks
         and appends ONLY 1 entry to the coarsest level-L KV cache.
+        Set `compile_step=True` (with `temperature=0.0`) to fuse the static-shape
+        top-down super-chunk decoder with `mx.compile`.
         """
         B, T_p = prompt.shape
         S = self.config.total_compression
@@ -398,34 +471,18 @@ class PHOTONModel(nn.Module):
         num_super_chunks = (num_new_tokens + S - 1) // S
         top_latent, coarsest_cache = self.prefill_recursive(aligned_prompt)
 
+        use_compiled = compile_step and temperature <= 0.0
+        top_down_fn = (
+            self._get_compiled_top_down_greedy()
+            if use_compiled
+            else lambda tl: self._top_down_super_chunk(tl, temperature=temperature, top_k=top_k)
+        )
+
         generated_chunks: List[mx.array] = []
         for _ in range(num_super_chunks):
-            curr_cond = top_latent  # [B, 1, D_L]
-            top_children: Optional[mx.array] = None
-
-            # Descend latent levels L -> 2 (generating chunks in parallel!)
-            for l in range(L, 1, -1):
-                latents_lower = self._decode_latent_level(l - 1, curr_cond)
-                if l == L:
-                    # [B, C_L, D_{L-1}] used to recursively update coarsest stream
-                    top_children = latents_lower
-                N_prev, C_l, D_lower = latents_lower.shape
-                curr_cond = latents_lower.reshape(N_prev * C_l, 1, D_lower)
-
-            # Decode all token chunks at level 1 in parallel!
-            toks_flat, hiddens_flat = self._decode_token_level(
-                curr_cond, temperature=temperature, top_k=top_k
-            )
-            super_chunk_tokens = toks_flat.reshape(B, S)
+            super_chunk_tokens, a_top = top_down_fn(top_latent)
             generated_chunks.append(super_chunk_tokens)
-
             # Update ONLY the coarsest level-L encoder stream (1 new KV entry!)
-            if L > 1:
-                assert top_children is not None
-                a_top = self.chunkers[L - 1](top_children)  # [B, 1, D_L]
-            else:
-                # For L == 1, update directly from decoder-reconstructed latents (no re-embedding)
-                a_top = self.chunkers[0](hiddens_flat)  # [B, 1, D_1]
             top_latent = self.encoders[L - 1](a_top, caches=coarsest_cache)
 
         all_new = mx.concatenate(generated_chunks, axis=1)[:, :num_new_tokens]
@@ -436,6 +493,100 @@ class PHOTONModel(nn.Module):
             kv_len = coarsest_cache[0].offset if coarsest_cache else 0
             return out_tokens, {"kv_cache_bytes": kv_bytes, "coarsest_kv_len": kv_len}
         return out_tokens
+
+    def measure_recgen_drift(
+        self,
+        prompt: mx.array,
+        num_super_chunks: int = 8,
+        temperature: float = 0.0,
+        top_k: int = 0,
+    ) -> Dict[str, List[float]]:
+        """Measure per-step latent & token drift between RecGen and bottom-up encoding.
+
+        At each super-chunk step k = 1..K:
+          - `mid_latent_cos_sim`: cosine similarity at level L-1 between RecGen's
+            decoder-generated child latents and true bottom-up re-encoded level-(L-1)
+            latents on the exact same generated tokens (the direct L_rec boundary).
+          - `top_latent_cos_sim`: cosine similarity at level L between RecGen's
+            recursively updated coarsest latent and true bottom-up re-encoded level-L.
+          - `token_match_rate`: fraction of greedy tokens matching between RecGen and
+            HierGen rolled out independently from the same prompt.
+          - `distinct_token_ratio`: fraction of distinct tokens in the generated rollout.
+        """
+        B, T_p = prompt.shape
+        S = self.config.total_compression
+        L = self.config.num_levels
+        C_top = self.config.chunk_sizes[L - 1]
+
+        rem = T_p % S
+        aligned_prompt = (
+            mx.concatenate([mx.zeros((B, S - rem), dtype=prompt.dtype), prompt], axis=1)
+            if rem != 0
+            else prompt
+        )
+
+        # 1. Roll out RecGen while tracking level-(L-1) children & level-L latents
+        rec_top, rec_cache = self.prefill_recursive(aligned_prompt)
+        rec_latents: List[mx.array] = []
+        rec_children: List[mx.array] = []
+        rec_chunks: List[mx.array] = []
+        for _ in range(num_super_chunks):
+            toks, a_top, children = self._top_down_super_chunk(
+                rec_top, temperature=temperature, top_k=top_k, return_children=True
+            )
+            rec_top = self.encoders[L - 1](a_top, caches=rec_cache)
+            rec_chunks.append(toks)
+            rec_children.append(children)
+            rec_latents.append(rec_top)
+
+        # Re-encode RecGen's generated sequence bottom-up (ground-truth latents at all levels)
+        rec_full = mx.concatenate([aligned_prompt] + rec_chunks, axis=1)
+        gt_states = self.encode_bottom_up(rec_full)
+        gt_top = gt_states[L]          # [B, M_p + K, D_L]
+        gt_mid = gt_states[L - 1]      # [B, (M_p + K) * C_top, D_{L-1}]
+        M_p = aligned_prompt.shape[1] // S
+
+        eps = 1e-6
+        top_cos_sims: List[float] = []
+        mid_cos_sims: List[float] = []
+        for k in range(num_super_chunks):
+            r_top = rec_latents[k].squeeze(1)
+            g_top = gt_top[:, M_p + k, :]
+            r_norm = r_top / mx.sqrt(mx.sum(r_top * r_top, axis=-1, keepdims=True) + eps)
+            g_norm = g_top / mx.sqrt(mx.sum(g_top * g_top, axis=-1, keepdims=True) + eps)
+            top_cos_sims.append(float(mx.mean(mx.sum(r_norm * g_norm, axis=-1)).item()))
+
+            r_mid = rec_children[k]  # [B, C_top, D_{L-1}]
+            g_mid = gt_mid[:, (M_p + k) * C_top : (M_p + k + 1) * C_top, :]
+            rm_norm = r_mid / mx.sqrt(mx.sum(r_mid * r_mid, axis=-1, keepdims=True) + eps)
+            gm_norm = g_mid / mx.sqrt(mx.sum(g_mid * g_mid, axis=-1, keepdims=True) + eps)
+            mid_cos_sims.append(float(mx.mean(mx.sum(rm_norm * gm_norm, axis=-1)).item()))
+
+        # 2. Independent greedy HierGen rollout for token agreement per super-chunk
+        hier_full = self.generate_hierarchical(
+            aligned_prompt, num_new_tokens=num_super_chunks * S, temperature=0.0
+        )
+        hier_new = hier_full[:, aligned_prompt.shape[1] :]
+        rec_new = mx.concatenate(rec_chunks, axis=1)
+        mx.eval(hier_new, rec_new)
+
+        tok_matches: List[float] = []
+        distinct_ratios: List[float] = []
+        for k in range(num_super_chunks):
+            sl = slice(k * S, (k + 1) * S)
+            match = float(mx.mean((rec_new[:, sl] == hier_new[:, sl]).astype(mx.float32)).item())
+            tok_matches.append(match)
+            # Distinct token fraction inside chunk across batch
+            flat_vals = rec_new[:, sl].tolist()
+            avg_uniq = sum(len(set(row)) / S for row in flat_vals) / max(len(flat_vals), 1)
+            distinct_ratios.append(avg_uniq)
+
+        return {
+            "mid_latent_cos_sim": mid_cos_sims,
+            "top_latent_cos_sim": top_cos_sims,
+            "token_match_rate": tok_matches,
+            "distinct_token_ratio": distinct_ratios,
+        }
 
     # ------------------------------------------------------------------
     # Inference Mode 2: Hierarchical Generation (HierGen, bottom-up re-encoded)
