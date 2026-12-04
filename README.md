@@ -95,6 +95,22 @@ Weight transplanting (embeddings + Transformer blocks + mean-pool chunker / iden
 
 Transplanting + boundary-weighted Top-128 KL slashes chunk-boundary perplexity nearly **5×** (`324 → 65.8`) using 3× fewer tokens, and native 4-bit MLX quantization cuts checkpoint size by `3.54×` while accelerating `RecGen` by `1.58×–2.40×` with only `+0.55` PPL cost.
 
+### 5. Non-Text Modalities: Continuous Time-Series & Multi-Codebook Audio Codec (`v0.5`)
+
+Demonstrating PHOTON as a general-purpose hierarchical sequence engine beyond text (`scripts/bench_modalities.py` on Apple M5):
+
+**A. Continuous Multivariate Time-Series (`K=4` channels, multi-scale signals + cross-channel coupling):**
+
+| Model | Params | 1-Step MSE | 64-Step Rollout MSE | Train (steps/s) | Forecast (`B=16, ctx=2048`) | KV Cache |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **PHOTONTimeSeries (`16×`)** | 5.36M | 0.16522 | **0.76130** (`-27.6%`) | **101,310** (`2.97×`) | **395,487.7 stp/s** (**18.07×**) | **8.25 MB** (**12.0×**) |
+| **VanillaTimeSeries** | 4.23M | **0.01060** | 1.05188 | 34,078 | 21,889.4 stp/s | 98.95 MB |
+
+*(Vanilla wins 1-step teacher-forced MSE, but compounds error over 64-step autoregressive rollouts; PHOTON's hierarchical latent stream beats Vanilla on 64-step MSE while forecasting `18.07×` faster with `12×` smaller KV cache.)*
+
+**B. Multi-Codebook RVQ Audio Codec (`Q=4` codebooks, `V=512`, 50 Hz EnCodec/Mimi style):**
+* **PHOTONAudioCodec (`5.89M, S=16×`):** Trains at **`61,263 frames/s`**, achieves **`94.5%`** next-frame multi-codebook accuracy (`CE 0.3209`), and synthesizes at **`2,907.8 frames/s` (`58.2×` real-time @ 50 Hz)** with only **`576 KB`** KV cache over 46 seconds (`2,304` frames) of audio context.
+
 ---
 
 ## Quickstart
@@ -137,6 +153,9 @@ PYTHONPATH=src python scripts/distill_convert.py \
   --teacher-ckpt checkpoints/tinystories_bpe/vanilla \
   --data-dir data/tinystories_gpt2 \
   --chunk-sizes 4 --converter-lens 4 --steps 400 --quant-bits 4
+
+# 8. Run non-text modality benchmarks (Continuous Time-Series & Multi-Codebook Audio Codec)
+PYTHONPATH=src python scripts/bench_modalities.py
 ```
 
 ## Minimal Usage
@@ -175,7 +194,7 @@ print(out.shape, stats)
 - [x] **v0.2** — `mx.compile` fused training & `RecGen` decoding (`21.44×` at `B=16, ctx=4096`), `safetensors` checkpoint save/load, CLI generation (`scripts/generate.py`), optional `tiktoken` BPE tokenizer, and `L_rec` drift ablation (`scripts/eval_drift.py`).
 - [x] **v0.3** — TinyStories GPT-2 BPE binary memmap pipeline (`scripts/prepare_data.py`), native `bfloat16` pretraining (`scripts/pretrain_bpe.py`), and long-horizon `RecGen` vs `HierGen` extrapolation/drift evaluation (`scripts/eval_long_horizon.py`).
 - [x] **v0.4** — Experimental **Transformer → PHOTON conversion pipeline** (`src/photonmac/convert.py`, `scripts/distill_convert.py`: weight transplant + Top-128 KL & boundary-weighted distillation) + native **4-bit/8-bit MLX quantization** with automatic `safetensors` checkpoint reload.
-- [ ] **v0.5** — Non-text sequence modalities (audio codec tokens, multimodal streams, & long-horizon time-series).
+- [x] **v0.5** — Non-text sequence modalities (`src/photonmac/modalities.py`, `scripts/bench_modalities.py`): `PHOTONTimeSeries` (`18.07×` faster & `-27.6%` 64-step rollout MSE vs Vanilla) and `PHOTONAudioCodec` (`58.2×` real-time @ 50 Hz RVQ synthesis with `576 KB` KV cache).
 
 ---
 

@@ -8,15 +8,27 @@ from .convert import (
     compute_distillation_loss,
     transplant_transformer_to_photon,
 )
+from .modalities import (
+    AudioCodecConfig,
+    PHOTONAudioCodec,
+    PHOTONTimeSeries,
+    TimeSeriesConfig,
+    VanillaTimeSeries,
+)
 from .photon import PHOTONModel, count_parameters
 from .tokenizer import ByteTokenizer, TiktokenBPE, get_tokenizer
 
 __all__ = [
+    "AudioCodecConfig",
     "ByteTokenizer",
+    "PHOTONAudioCodec",
     "PHOTONConfig",
     "PHOTONModel",
+    "PHOTONTimeSeries",
     "TiktokenBPE",
+    "TimeSeriesConfig",
     "VanillaConfig",
+    "VanillaTimeSeries",
     "VanillaTransformer",
     "build_converted_photon_config",
     "compute_distillation_loss",
