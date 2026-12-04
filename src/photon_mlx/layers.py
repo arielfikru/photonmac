@@ -1,0 +1,184 @@
+"""Core LLaMA-style Transformer building blocks with KV cache in Apple MLX."""
+
+from typing import List, Optional, Tuple
+
+import mlx.core as mx
+import mlx.nn as nn
+
+
+class KVCache:
+    """Simple dynamic KV cache for a single attention layer in MLX.
+
+    Stores K, V in layout [B, H_kv, T, D_head] using amortized buffer growth
+    so single-step decoding avoids repeated full-sequence reallocations.
+    """
+
+    def __init__(self, step: int = 256) -> None:
+        self.keys: Optional[mx.array] = None
+        self.values: Optional[mx.array] = None
+        self.offset: int = 0
+        self.step: int = step
+
+    def update_and_fetch(
+        self, keys: mx.array, values: mx.array
+    ) -> Tuple[mx.array, mx.array]:
+        prev = self.offset
+        seq_len = keys.shape[2]
+        if self.keys is None or (prev + seq_len) > self.keys.shape[2]:
+            B, H_kv, _, D_head = keys.shape
+            n_steps = (self.step + seq_len - 1) // self.step
+            new_cap = n_steps * self.step
+            k_buf = mx.zeros((B, H_kv, new_cap, D_head), dtype=keys.dtype)
+            v_buf = mx.zeros((B, H_kv, new_cap, D_head), dtype=values.dtype)
+            if self.keys is not None:
+                if prev % self.step != 0:
+                    self.keys = self.keys[:, :, :prev, :]
+                    self.values = self.values[:, :, :prev, :]
+                self.keys = mx.concatenate([self.keys, k_buf], axis=2)
+                self.values = mx.concatenate([self.values, v_buf], axis=2)
+            else:
+                self.keys = k_buf
+                self.values = v_buf
+
+        self.offset = prev + seq_len
+        self.keys[:, :, prev : self.offset, :] = keys
+        self.values[:, :, prev : self.offset, :] = values
+        return self.keys[:, :, : self.offset, :], self.values[:, :, : self.offset, :]
+
+    @property
+    def active_nbytes(self) -> int:
+        if self.keys is None or self.offset == 0:
+            return 0
+        B, H_kv, _, D_head = self.keys.shape
+        return 2 * B * H_kv * self.offset * D_head * self.keys.dtype.size
+
+
+def _round_multiple(x: float, mult: int = 64) -> int:
+    return max(mult, int((int(x) + mult - 1) // mult) * mult)
+
+
+class SwiGLU(nn.Module):
+    """LLaMA-style SwiGLU feed-forward network."""
+
+    def __init__(self, dim: int, ffn_mult: float = 8.0 / 3.0) -> None:
+        super().__init__()
+        hidden = _round_multiple(dim * ffn_mult, 64)
+        self.w_gate = nn.Linear(dim, hidden, bias=False)
+        self.w_up = nn.Linear(dim, hidden, bias=False)
+        self.w_down = nn.Linear(hidden, dim, bias=False)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return self.w_down(nn.silu(self.w_gate(x)) * self.w_up(x))
+
+
+class CausalSelfAttention(nn.Module):
+    """Multi-head / Grouped-Query Causal Self-Attention with RoPE and KV cache."""
+
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        num_kv_heads: int,
+        rope_theta: float = 10000.0,
+    ) -> None:
+        super().__init__()
+        self.dim = dim
+        self.num_heads = num_heads
+        self.num_kv_heads = num_kv_heads
+        self.head_dim = dim // num_heads
+        self.scale = self.head_dim**-0.5
+
+        self.q_proj = nn.Linear(dim, num_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(dim, num_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(dim, num_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(num_heads * self.head_dim, dim, bias=False)
+        self.rope = nn.RoPE(self.head_dim, traditional=False, base=rope_theta)
+
+    def __call__(
+        self,
+        x: mx.array,
+        cache: Optional[KVCache] = None,
+    ) -> mx.array:
+        B, L, _ = x.shape
+
+        q = self.q_proj(x).reshape(B, L, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
+        k = self.k_proj(x).reshape(B, L, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+        v = self.v_proj(x).reshape(B, L, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+
+        offset = cache.offset if cache is not None else 0
+        q = self.rope(q, offset=offset)
+        k = self.rope(k, offset=offset)
+
+        if cache is not None:
+            k, v = cache.update_and_fetch(k, v)
+
+        # MLX fast scaled_dot_product_attention natively supports GQA & "causal" mask
+        mask = "causal" if L > 1 else None
+        out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
+        out = out.transpose(0, 2, 1, 3).reshape(B, L, self.dim)
+        return self.o_proj(out)
+
+
+class TransformerBlock(nn.Module):
+    """Pre-norm LLaMA-style causal Transformer block."""
+
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        num_kv_heads: int,
+        ffn_mult: float = 8.0 / 3.0,
+        rope_theta: float = 10000.0,
+    ) -> None:
+        super().__init__()
+        self.attn_norm = nn.RMSNorm(dim)
+        self.attn = CausalSelfAttention(
+            dim=dim,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            rope_theta=rope_theta,
+        )
+        self.ffn_norm = nn.RMSNorm(dim)
+        self.ffn = SwiGLU(dim=dim, ffn_mult=ffn_mult)
+
+    def __call__(self, x: mx.array, cache: Optional[KVCache] = None) -> mx.array:
+        x = x + self.attn(self.attn_norm(x), cache=cache)
+        x = x + self.ffn(self.ffn_norm(x))
+        return x
+
+
+class CausalTransformerStack(nn.Module):
+    """Stack of causal TransformerBlocks with final RMSNorm and KV cache support."""
+
+    def __init__(
+        self,
+        dim: int,
+        num_layers: int,
+        num_heads: int,
+        num_kv_heads: int,
+        ffn_mult: float = 8.0 / 3.0,
+        rope_theta: float = 10000.0,
+    ) -> None:
+        super().__init__()
+        self.layers = [
+            TransformerBlock(
+                dim=dim,
+                num_heads=num_heads,
+                num_kv_heads=num_kv_heads,
+                ffn_mult=ffn_mult,
+                rope_theta=rope_theta,
+            )
+            for _ in range(num_layers)
+        ]
+        self.norm = nn.RMSNorm(dim)
+
+    def make_cache(self, step: int = 256) -> List[KVCache]:
+        return [KVCache(step=step) for _ in self.layers]
+
+    def __call__(
+        self, x: mx.array, caches: Optional[List[KVCache]] = None
+    ) -> mx.array:
+        for i, layer in enumerate(self.layers):
+            layer_cache = caches[i] if caches is not None else None
+            x = layer(x, cache=layer_cache)
+        return self.norm(x)
