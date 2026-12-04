@@ -13,9 +13,9 @@ import time
 
 import mlx.core as mx
 
-from photon_mlx.baseline import VanillaTransformer
-from photon_mlx.config import PHOTONConfig, VanillaConfig
-from photon_mlx.photon import PHOTONModel, count_parameters
+from photon_lm_mlx.baseline import VanillaTransformer
+from photon_lm_mlx.config import PHOTONConfig, VanillaConfig
+from photon_lm_mlx.photon import PHOTONModel, count_parameters
 
 
 def benchmark_photon(model: PHOTONModel, batch_size: int, prompt_len: int, gen_tokens: int):

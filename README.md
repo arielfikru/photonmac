@@ -1,4 +1,4 @@
-# photon-mlx
+# photon-lm-mlx
 
 Unofficial, from-scratch **Apple MLX** implementation of **PHOTON: Parallel Hierarchical Operation for Top-down Networks** ([arXiv:2512.20687](https://arxiv.org/abs/2512.20687) — Fujitsu Limited, RIKEN Center for AIP, Institute of Science Tokyo, Tokai University).
 
@@ -69,8 +69,8 @@ Comparing an **11.03M-parameter PHOTON** (`L=2, C=4×4 = 16×` sequence compress
 ## Quickstart
 
 ```bash
-git clone https://github.com/arielfikru/photon-mlx.git
-cd photon-mlx
+git clone https://github.com/arielfikru/photon-lm-mlx.git
+cd photon-lm-mlx
 
 # Create environment (Python 3.10–3.12 recommended for MLX)
 uv venv --python 3.12 .venv
@@ -91,7 +91,7 @@ PYTHONPATH=src python scripts/train_compare.py --data-path /path/to/corpus.txt -
 
 ```python
 import mlx.core as mx
-from photon_mlx import PHOTONConfig, PHOTONModel
+from photon_lm_mlx import PHOTONConfig, PHOTONModel
 
 cfg = PHOTONConfig(
     vocab_size=256,

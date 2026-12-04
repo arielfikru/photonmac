@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "photon-mlx"
+name = "photon-lm-mlx"
 version = "0.1.0"
 description = "From-scratch Apple MLX implementation of PHOTON (arXiv:2512.20687): Parallel Hierarchical Operation for Top-down Networks"
 requires-python = ">=3.10"
@@ -16,8 +16,8 @@ dependencies = [
 dev = ["pytest>=8.0.0"]
 
 [project.urls]
-Homepage = "https://github.com/arielfikru/photon-mlx"
-Repository = "https://github.com/arielfikru/photon-mlx"
+Homepage = "https://github.com/arielfikru/photon-lm-mlx"
+Repository = "https://github.com/arielfikru/photon-lm-mlx"
 
 [tool.setuptools.packages.find]
 where = ["src"]

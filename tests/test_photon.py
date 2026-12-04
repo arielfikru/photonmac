@@ -5,10 +5,10 @@ import mlx.nn as nn
 import pytest
 from mlx.utils import tree_flatten
 
-from photon_mlx.baseline import VanillaTransformer
-from photon_mlx.config import PHOTONConfig, VanillaConfig
-from photon_mlx.layers import CausalTransformerStack
-from photon_mlx.photon import PHOTONModel, count_parameters
+from photon_lm_mlx.baseline import VanillaTransformer
+from photon_lm_mlx.config import PHOTONConfig, VanillaConfig
+from photon_lm_mlx.layers import CausalTransformerStack
+from photon_lm_mlx.photon import PHOTONModel, count_parameters
 
 
 @pytest.mark.parametrize(
