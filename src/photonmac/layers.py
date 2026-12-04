@@ -98,16 +98,17 @@ class CausalSelfAttention(nn.Module):
         self,
         x: mx.array,
         cache: Optional[KVCache] = None,
-    ) -> mx.array:
+        return_pre_rope_kv: bool = False,
+    ):
         B, L, _ = x.shape
 
         q = self.q_proj(x).reshape(B, L, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
-        k = self.k_proj(x).reshape(B, L, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+        k_pre = self.k_proj(x).reshape(B, L, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
         v = self.v_proj(x).reshape(B, L, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
 
         offset = cache.offset if cache is not None else 0
         q = self.rope(q, offset=offset)
-        k = self.rope(k, offset=offset)
+        k = self.rope(k_pre, offset=offset)
 
         if cache is not None:
             k, v = cache.update_and_fetch(k, v)
@@ -134,7 +135,10 @@ class CausalSelfAttention(nn.Module):
             mask = "causal" if L > 1 else None
             out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
         out = out.transpose(0, 2, 1, 3).reshape(B, L, self.dim)
-        return self.o_proj(out)
+        out = self.o_proj(out)
+        if return_pre_rope_kv:
+            return out, k_pre, v
+        return out
 
 
 class TransformerBlock(nn.Module):
@@ -159,7 +163,19 @@ class TransformerBlock(nn.Module):
         self.ffn_norm = nn.RMSNorm(dim)
         self.ffn = SwiGLU(dim=dim, ffn_mult=ffn_mult)
 
-    def __call__(self, x: mx.array, cache: Optional[KVCache] = None) -> mx.array:
+    def __call__(
+        self,
+        x: mx.array,
+        cache: Optional[KVCache] = None,
+        return_pre_rope_kv: bool = False,
+    ):
+        if return_pre_rope_kv:
+            attn_out, k_pre, v = self.attn(
+                self.attn_norm(x), cache=cache, return_pre_rope_kv=True
+            )
+            x = x + attn_out
+            x = x + self.ffn(self.ffn_norm(x))
+            return x, k_pre, v
         x = x + self.attn(self.attn_norm(x), cache=cache)
         x = x + self.ffn(self.ffn_norm(x))
         return x
@@ -194,8 +210,20 @@ class CausalTransformerStack(nn.Module):
         return [KVCache(step=step) for _ in self.layers]
 
     def __call__(
-        self, x: mx.array, caches: Optional[List[KVCache]] = None
-    ) -> mx.array:
+        self,
+        x: mx.array,
+        caches: Optional[List[KVCache]] = None,
+        return_pre_rope_kv: bool = False,
+    ):
+        if return_pre_rope_kv:
+            k_pres: List[mx.array] = []
+            vs: List[mx.array] = []
+            for i, layer in enumerate(self.layers):
+                layer_cache = caches[i] if caches is not None else None
+                x, k_pre, v = layer(x, cache=layer_cache, return_pre_rope_kv=True)
+                k_pres.append(k_pre)
+                vs.append(v)
+            return self.norm(x), k_pres, vs
         for i, layer in enumerate(self.layers):
             layer_cache = caches[i] if caches is not None else None
             x = layer(x, cache=layer_cache)

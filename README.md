@@ -4,13 +4,14 @@ Unofficial, from-scratch **Apple MLX** implementation of **PHOTON: Parallel Hier
 
 > **Disclaimer:** Independent open-source research implementation built from the arXiv paper for Apple Silicon (MLX). Not affiliated with or endorsed by Fujitsu.
 
-## Highlights (`v0.5.0` on Apple M5, 16 GB Unified Memory)
+## Highlights (`v0.6.0` on Apple M5, 16 GB Unified Memory)
 
+- **ChronoPHOTON — 1M Tokens in 51.75 MB (`79.1×` KV Compression):** Combines PHOTON's `16×` sequence compression with ChronoKV's Pre-RoPE `4K2V` bit-packing (per-channel INT4 K, per-token INT2 V): **`1,048,576` tokens** take **`51.75 MB`** (`4,096 MB` flat LLaMA; `128 GB → 2.16 GB` at 8B geometry), with **`2.63 ms` $O(1)$ update** at Page 0 (`938×` faster than suffix recompute) and **`3,184 tok/s`** end-to-end 32K-context assembly + `RecGen`.
 - **Text LM (`RecGen` + `mx.compile`):** Up to **`21.44×`** decode throughput speedup and **`21.3×`** smaller KV cache (**`457.2×`** tok/s per MB) at `B=16, ctx=4096`; **`2.76×`** faster training (`59.5k` vs `21.6k tok/s`).
 - **Transformer → PHOTON Conversion & 4-bit MLX:** Weight transplant + Top-128 Sparse KL & boundary-weighted distillation slashes chunk-boundary PPL nearly **`5×`** (`324 → 65.8`) with `3×` fewer tokens; native 4-bit MLX cuts checkpoint size **`3.54×`** (`63.1 MB → 17.8 MB`) while accelerating `RecGen` **`1.58×–2.40×`** (`+0.55` PPL).
 - **Continuous Time-Series (`PHOTONTimeSeries`):** Beats a flat Transformer baseline by **`-27.6%`** on 64-step autoregressive rollout MSE while forecasting **`18.07×`** faster (`395k stp/s`) with **`12.0×`** smaller KV cache.
 - **Multi-Codebook Audio Codec (`PHOTONAudioCodec`):** Synthesizes 4-codebook 50 Hz RVQ audio at **`58.2×` real-time** (`2,908 frames/s`) with only **`576 KB`** KV cache over 46 seconds of context (`94.5%` next-frame accuracy).
-- **Verified Correctness:** `14/14` unit tests verifying strict causality across $L=1, 2, 3$ (text, continuous time-series, and multi-codebook audio), KV-cache parity, `safetensors` round-trip, `mx.compile`, `bfloat16` VJP, and 4-bit quantization.
+- **Verified Correctness:** `17/17` unit tests verifying strict causality across $L=1, 2, 3$ (text, continuous time-series, and multi-codebook audio), exact `uint4`/`uint2` bit-packing, $O(1)$ page update isolation, KV-cache parity, `safetensors` round-trip, `mx.compile`, `bfloat16` VJP, and 4-bit quantization.
 
 ---
 
@@ -119,6 +120,18 @@ Demonstrating PHOTON as a general-purpose hierarchical sequence engine beyond te
 **B. Multi-Codebook RVQ Audio Codec (`Q=4` codebooks, `V=512`, 50 Hz EnCodec/Mimi style):**
 * **PHOTONAudioCodec (`5.89M, S=16×`):** Trains at **`61,263 frames/s`**, achieves **`94.5%`** next-frame multi-codebook accuracy (`CE 0.3209`), and synthesizes at **`2,907.8 frames/s` (`58.2×` real-time @ 50 Hz)** with only **`576 KB`** KV cache over 46 seconds (`2,304` frames) of audio context.
 
+### 6. ChronoPHOTON — 1M-Token Context in 51.75 MB (`v0.6`)
+
+Integrating [ChronoKV](https://github.com/arielfikru/chronokv-research) Pre-RoPE `4K2V` bit-packing (per-channel INT4 Keys + per-token INT2 Values) with PHOTON's `16×` coarsest latent stream (`src/photonmac/chrono_kv.py`, `scripts/demo_1m_context.py`, `1,024` pages × `1,024` tokens = **`1,048,576` tokens** live on Apple M5 16 GB):
+
+| Metric (`1,048,576` tokens, 11M PHOTON `L=2, S=16×`) | Result | Comparison |
+| :--- | :---: | :--- |
+| **1M-Token Packed `4K2V` KV RAM** | **`51.75 MB`** | **`79.1×`** smaller than flat 8L LLaMA (`4,096 MB`) / **`59.4×`** pure (`16×` seq × `3.71×` bit) |
+| **8B-Class Projection (`32L/8KV/128D` @ 1M tok)** | **`2.16 GB`** | vs **`128.0 GB`** flat BF16 (fits inside 16 GB MacBook RAM!) |
+| **Page Ingest Throughput** | **`424,405 tok/s`** | `2.41 ms` per 1,024-token page |
+| **$O(1)$ In-Place Update (Page `0` of `1,024`)** | **`2.63 ms`** | **`938×`** faster than linear suffix recompute (`2,470.7 ms`), `0.0` drift on 1,023 other pages |
+| **Unpack `4K2V` + Dynamic RoPE (`32` pages = `32K` tok)** | **`3.82 ms`** | End-to-end assemble + compiled `RecGen` (64 tok): **`3,184.0 tok/s`** (`20.1 ms`, `6.02 MB` active KV) |
+
 ---
 
 ## Quickstart
@@ -164,6 +177,9 @@ PYTHONPATH=src python scripts/distill_convert.py \
 
 # 8. Run non-text modality benchmarks (Continuous Time-Series & Multi-Codebook Audio Codec)
 PYTHONPATH=src python scripts/bench_modalities.py
+
+# 9. Run the live 1-Million-Token ChronoPHOTON demo (4K2V Pre-RoPE + O(1) page update + RecGen)
+PYTHONPATH=src python scripts/demo_1m_context.py --num-pages 1024 --page-tokens 1024
 ```
 
 ## Minimal Usage
@@ -226,12 +242,13 @@ photonmac/
 │   ├── baseline.py     # Parameter-matched VanillaTransformer
 │   ├── convert.py      # Weight transplanting & Top-K Sparse KL + boundary-weighted distillation
 │   ├── checkpoint.py   # safetensors save/load + native 4-bit/8-bit MLX quantization
+│   ├── chrono_kv.py    # ChronoPHOTON: Pre-RoPE 4K2V bit-packed paged KV & O(1) update_page
 │   ├── modalities.py   # PHOTONTimeSeries, VanillaTimeSeries, & PHOTONAudioCodec
 │   ├── tokenizer.py    # ByteTokenizer + optional TiktokenBPE
 │   └── datasets.py     # TinyStories / TinyShakespeare downloader & uint16 memmap loader
 ├── scripts/            # benchmark_m5, train_compare, generate, eval_drift, prepare_data,
-│                       # pretrain_bpe, eval_long_horizon, distill_convert, bench_modalities
-└── tests/              # 14 unit tests (strict causality, KV parity, checkpoints, bf16, Q4, modalities)
+│                       # pretrain_bpe, eval_long_horizon, distill_convert, bench_modalities, demo_1m_context
+└── tests/              # 17 unit tests (strict causality, 4K2V packing, O(1) updates, bf16, Q4, modalities)
 ```
 
 ---
@@ -243,7 +260,8 @@ photonmac/
 - [x] **v0.3** — TinyStories GPT-2 BPE binary memmap pipeline (`scripts/prepare_data.py`), native `bfloat16` pretraining (`scripts/pretrain_bpe.py`), and long-horizon `RecGen` vs `HierGen` extrapolation/drift evaluation (`scripts/eval_long_horizon.py`).
 - [x] **v0.4** — Experimental **Transformer → PHOTON conversion pipeline** (`src/photonmac/convert.py`, `scripts/distill_convert.py`: weight transplant + Top-128 KL & boundary-weighted distillation) + native **4-bit/8-bit MLX quantization** with automatic `safetensors` checkpoint reload.
 - [x] **v0.5** — Non-text sequence modalities (`src/photonmac/modalities.py`, `scripts/bench_modalities.py`): `PHOTONTimeSeries` (`18.07×` faster & `-27.6%` 64-step rollout MSE vs Vanilla) and `PHOTONAudioCodec` (`58.2×` real-time @ 50 Hz RVQ synthesis with `576 KB` KV cache).
-- [ ] **v0.6+** — Direct Hugging Face weight adapter (`Qwen2.5-0.5B` / `SmolLM2-135M` → PHOTON conversion), autoregressive visual VQ-VAE tokenization experiment, and PyPI package release.
+- [x] **v0.6** — **ChronoPHOTON (`PHOTON × ChronoKV`)** (`src/photonmac/chrono_kv.py`, `scripts/demo_1m_context.py`): Pre-RoPE `4K2V` bit-packed coarsest paged KV, $O(1)$ `update_page`, dynamic target-position RoPE, and live **1,048,576-token** demo in **`51.75 MB`** (`79.1×` compression) on Apple M5 16 GB.
+- [ ] **v0.7+** — Direct Hugging Face weight adapter (`Qwen2.5-0.5B` / `SmolLM2-135M` → PHOTON conversion), `chronokv-server` Apple Silicon backend plugin, and autoregressive visual VQ-VAE tokenization.
 
 ---
 
