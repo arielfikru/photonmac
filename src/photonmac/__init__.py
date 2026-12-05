@@ -17,6 +17,12 @@ from .convert import (
     compute_distillation_loss,
     transplant_transformer_to_photon,
 )
+from .hf_adapter import (
+    HFTokenizer,
+    hf_config_to_vanilla_config,
+    load_hf_teacher,
+    map_hf_weights_to_vanilla,
+)
 from .modalities import (
     AudioCodecConfig,
     PHOTONAudioCodec,
@@ -34,6 +40,7 @@ __all__ = [
     "ChronoPHOTONConfig",
     "ChronoPHOTONPage",
     "ChronoPHOTONSystem",
+    "HFTokenizer",
     "PHOTONAudioCodec",
     "PHOTONConfig",
     "PHOTONModel",
@@ -47,10 +54,13 @@ __all__ = [
     "compute_distillation_loss",
     "count_parameters",
     "get_tokenizer",
+    "hf_config_to_vanilla_config",
     "kivi_dequantize",
     "kivi_quantize_k_per_channel",
     "kivi_quantize_v_per_token",
     "load_checkpoint",
+    "load_hf_teacher",
+    "map_hf_weights_to_vanilla",
     "quantize_model",
     "save_checkpoint",
     "transplant_transformer_to_photon",

@@ -83,6 +83,12 @@ def build_converted_photon_config(
     if decoder_layers is None:
         decoder_layers = tuple([2] * L)
 
+    inter_sizes = (
+        tuple([tc.intermediate_size] * (L + 1))
+        if tc.intermediate_size is not None
+        else None
+    )
+
     return PHOTONConfig(
         vocab_size=tc.vocab_size,
         dims=dims,
@@ -93,6 +99,9 @@ def build_converted_photon_config(
         num_heads=heads,
         num_kv_heads=kv_heads,
         ffn_mult=tc.ffn_mult,
+        intermediate_sizes=inter_sizes,
+        rms_norm_eps=tc.rms_norm_eps,
+        attention_bias=tc.attention_bias,
         rope_theta=tc.rope_theta,
         rec_loss_weight=rec_loss_weight,
         rec_loss_type="cosine",
@@ -140,34 +149,40 @@ def transplant_transformer_to_photon(
 
     # 2. Transplant Transformer blocks into encoders & decoders when dims match
     if all(d == teacher.config.dim for d in student_cfg.dims):
-        # Coarsest encoder gets teacher's top layers (preserving deep contextual reasoning)
         top_enc = student.encoders[L - 1]
-        n_top = len(top_enc.layers)
-        for i in range(n_top):
-            src_idx = max(0, n_t - n_top + i)
-            _copy_module_weights(t_layers[src_idx], top_enc.layers[i])
-        _copy_module_weights(teacher.backbone.norm, top_enc.norm)
-
-        # Lower encoders (if L > 1) get teacher's bottom layers
-        for l_idx in range(L - 1):
-            enc = student.encoders[l_idx]
-            for i, layer in enumerate(enc.layers):
-                _copy_module_weights(t_layers[i % n_t], layer)
-
-        # Token-level decoder G^{(1)} gets teacher's final layers (aligned with lm_head!)
         tok_dec = student.decoders[0]
+        n_top = len(top_enc.layers)
         n_dec0 = len(tok_dec.layers)
-        for i in range(n_dec0):
-            src_idx = max(0, n_t - n_dec0 + i)
-            _copy_module_weights(t_layers[src_idx], tok_dec.layers[i])
-        _copy_module_weights(teacher.backbone.norm, tok_dec.norm)
 
-        # Higher latent decoders (if L > 1) get teacher's middle layers
-        for l_idx in range(1, L):
-            dec = student.decoders[l_idx]
-            mid_start = max(0, (n_t - len(dec.layers)) // 2)
-            for i, layer in enumerate(dec.layers):
-                _copy_module_weights(t_layers[(mid_start + i) % n_t], layer)
+        if L == 1 and (n_top + n_dec0) <= n_t:
+            # Preserve exact sequential layer hierarchy: lower layers -> encoder, upper -> decoder
+            for i in range(n_top):
+                _copy_module_weights(t_layers[i], top_enc.layers[i])
+            for i in range(n_dec0):
+                _copy_module_weights(t_layers[n_t - n_dec0 + i], tok_dec.layers[i])
+            _copy_module_weights(teacher.backbone.norm, tok_dec.norm)
+        else:
+            # Multi-level or custom depth fallback
+            for i in range(n_top):
+                src_idx = max(0, n_t - n_top + i)
+                _copy_module_weights(t_layers[src_idx], top_enc.layers[i])
+            _copy_module_weights(teacher.backbone.norm, top_enc.norm)
+
+            for l_idx in range(L - 1):
+                enc = student.encoders[l_idx]
+                for i, layer in enumerate(enc.layers):
+                    _copy_module_weights(t_layers[i % n_t], layer)
+
+            for i in range(n_dec0):
+                src_idx = max(0, n_t - n_dec0 + i)
+                _copy_module_weights(t_layers[src_idx], tok_dec.layers[i])
+            _copy_module_weights(teacher.backbone.norm, tok_dec.norm)
+
+            for l_idx in range(1, L):
+                dec = student.decoders[l_idx]
+                mid_start = max(0, (n_t - len(dec.layers)) // 2)
+                for i, layer in enumerate(dec.layers):
+                    _copy_module_weights(t_layers[(mid_start + i) % n_t], layer)
 
     # 3. Warm-start chunkers (mean-pool) & converters (identity)
     for chunker in student.chunkers:

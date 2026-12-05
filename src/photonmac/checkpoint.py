@@ -30,6 +30,7 @@ def _dict_to_photon_config(d: dict) -> PHOTONConfig:
         "decoder_layers",
         "num_heads",
         "num_kv_heads",
+        "intermediate_sizes",
     ):
         if tuple_field in data and isinstance(data[tuple_field], list):
             data[tuple_field] = tuple(data[tuple_field])

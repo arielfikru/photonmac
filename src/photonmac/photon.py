@@ -128,6 +128,13 @@ class PHOTONModel(nn.Module):
                 num_kv_heads=config.num_kv_heads[l],
                 ffn_mult=config.ffn_mult,
                 rope_theta=config.rope_theta,
+                hidden_dim=(
+                    config.intermediate_sizes[l]
+                    if config.intermediate_sizes is not None
+                    else None
+                ),
+                rms_norm_eps=config.rms_norm_eps,
+                attention_bias=config.attention_bias,
             )
             for l in range(1, L + 1)
         ]
@@ -152,6 +159,13 @@ class PHOTONModel(nn.Module):
                 num_kv_heads=config.num_kv_heads[l - 1],
                 ffn_mult=config.ffn_mult,
                 rope_theta=config.rope_theta,
+                hidden_dim=(
+                    config.intermediate_sizes[l - 1]
+                    if config.intermediate_sizes is not None
+                    else None
+                ),
+                rms_norm_eps=config.rms_norm_eps,
+                attention_bias=config.attention_bias,
             )
             for l in range(1, L + 1)
         ]

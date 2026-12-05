@@ -1,7 +1,7 @@
 """Configuration dataclasses for PHOTON and Vanilla Transformer baselines."""
 
-from dataclasses import dataclass, field
-from typing import Tuple
+from dataclasses import dataclass
+from typing import Optional, Tuple
 
 
 @dataclass
@@ -28,6 +28,9 @@ class PHOTONConfig:
     num_heads: Tuple[int, ...] = (4, 6, 8)  # length L + 1 (per dim D_0..D_L)
     num_kv_heads: Tuple[int, ...] = (2, 2, 4)  # length L + 1 (GQA)
     ffn_mult: float = 8.0 / 3.0
+    intermediate_sizes: Optional[Tuple[int, ...]] = None  # optional explicit FFN dims (len L+1)
+    rms_norm_eps: float = 1e-5
+    attention_bias: bool = False
     rope_theta: float = 10000.0
     rec_loss_weight: float = 0.5  # alpha in L = L_token + alpha * L_rec
     rec_loss_type: str = "cosine"  # "cosine" or "mse"
@@ -80,5 +83,8 @@ class VanillaConfig:
     num_heads: int = 6
     num_kv_heads: int = 2
     ffn_mult: float = 8.0 / 3.0
+    intermediate_size: Optional[int] = None
+    rms_norm_eps: float = 1e-5
+    attention_bias: bool = False
     rope_theta: float = 10000.0
     tie_word_embeddings: bool = True

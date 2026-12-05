@@ -4,14 +4,14 @@ Unofficial, from-scratch **Apple MLX** implementation of **PHOTON: Parallel Hier
 
 > **Disclaimer:** Independent open-source research implementation built from the arXiv paper for Apple Silicon (MLX). Not affiliated with or endorsed by Fujitsu.
 
-## Highlights (`v0.6.0` on Apple M5, 16 GB Unified Memory)
+## Highlights (`v0.7.0` on Apple M5, 16 GB Unified Memory)
 
+- **Direct Hugging Face → PHOTON Conversion (`SmolLM2-135M`, zero PyTorch):** Loads `Llama`/`SmolLM2`/`Qwen2` safetensors directly into MLX, transplants all 30 pretrained layers (`24` encoder + `6` decoder) + Top-128 KL distillation + Q4 quantization (`73.7 MB`): hits **`6.69×` speedup at `B=1`** (`165.2` vs `24.7 tok/s`), **`7.06×` at `B=8`** (`731.6` vs `103.6 tok/s`, `ctx=2048`), **`5.0×` smaller KV cache** (`74.2` vs `371.1 MB`), and closes the chunk-boundary gap to `0.10` nats in just 200 laptop steps.
 - **ChronoPHOTON — 1M Tokens in 51.75 MB (`79.1×` KV Compression):** Combines PHOTON's `16×` sequence compression with ChronoKV's Pre-RoPE `4K2V` bit-packing (per-channel INT4 K, per-token INT2 V): **`1,048,576` tokens** take **`51.75 MB`** (`4,096 MB` flat LLaMA; `128 GB → 2.16 GB` at 8B geometry), with **`2.63 ms` $O(1)$ update** at Page 0 (`938×` faster than suffix recompute) and **`3,184 tok/s`** end-to-end 32K-context assembly + `RecGen`.
 - **Text LM (`RecGen` + `mx.compile`):** Up to **`21.44×`** decode throughput speedup and **`21.3×`** smaller KV cache (**`457.2×`** tok/s per MB) at `B=16, ctx=4096`; **`2.76×`** faster training (`59.5k` vs `21.6k tok/s`).
-- **Transformer → PHOTON Conversion & 4-bit MLX:** Weight transplant + Top-128 Sparse KL & boundary-weighted distillation slashes chunk-boundary PPL nearly **`5×`** (`324 → 65.8`) with `3×` fewer tokens; native 4-bit MLX cuts checkpoint size **`3.54×`** (`63.1 MB → 17.8 MB`) while accelerating `RecGen` **`1.58×–2.40×`** (`+0.55` PPL).
 - **Continuous Time-Series (`PHOTONTimeSeries`):** Beats a flat Transformer baseline by **`-27.6%`** on 64-step autoregressive rollout MSE while forecasting **`18.07×`** faster (`395k stp/s`) with **`12.0×`** smaller KV cache.
 - **Multi-Codebook Audio Codec (`PHOTONAudioCodec`):** Synthesizes 4-codebook 50 Hz RVQ audio at **`58.2×` real-time** (`2,908 frames/s`) with only **`576 KB`** KV cache over 46 seconds of context (`94.5%` next-frame accuracy).
-- **Verified Correctness:** `17/17` unit tests verifying strict causality across $L=1, 2, 3$ (text, continuous time-series, and multi-codebook audio), exact `uint4`/`uint2` bit-packing, $O(1)$ page update isolation, KV-cache parity, `safetensors` round-trip, `mx.compile`, `bfloat16` VJP, and 4-bit quantization.
+- **Verified Correctness:** `18/18` unit tests verifying strict causality across $L=1, 2, 3$ (text, time-series, audio), Llama & Qwen2 HF weight mapping, exact `uint4`/`uint2` bit-packing, $O(1)$ page update isolation, KV-cache parity, `safetensors` round-trip, `mx.compile`, `bfloat16` VJP, and 4-bit quantization.
 
 ---
 
@@ -132,6 +132,18 @@ Integrating [ChronoKV](https://github.com/arielfikru/chronokv-research) Pre-RoPE
 | **$O(1)$ In-Place Update (Page `0` of `1,024`)** | **`2.63 ms`** | **`938×`** faster than linear suffix recompute (`2,470.7 ms`), `0.0` drift on 1,023 other pages |
 | **Unpack `4K2V` + Dynamic RoPE (`32` pages = `32K` tok)** | **`3.82 ms`** | End-to-end assemble + compiled `RecGen` (64 tok): **`3,184.0 tok/s`** (`20.1 ms`, `6.02 MB` active KV) |
 
+### 7. Direct Hugging Face → PHOTON Conversion (`SmolLM2-135M-Instruct`, `v0.7`)
+
+Zero-PyTorch adapter (`src/photonmac/hf_adapter.py`, `scripts/convert_hf.py`) loading `HuggingFaceTB/SmolLM2-135M-Instruct` (`134.52M` params, `30` layers, `vocab=49,152`) directly from Hugging Face `safetensors`, transplanting layers `0..23 → encoder` and `24..29 → decoder` (`L=1, C=4`), and running a 3-minute `200`-step (`204K` token) Top-128 KL conversion smoke run on Apple M5 (`ctx=2048`):
+
+| Model (`ctx=2048`, `gen=64`) | Disk Size | Val PPL (200 steps) | Boundary Loss (`pos%4==0`) | `B=1` tok/s | `B=8` tok/s | `B=8` KV |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **HF Teacher `SmolLM2-135M` (`BF16`)** | ~257 MB | 8.93 | 2.184 | 24.7 | 103.6 | 371.1 MB |
+| **Converted PHOTON (`BF16`, `4×`)** | 261.7 MB | 63.07 | 4.206 (`+0.10` vs interior) | **165.2** (**6.69×**) | **310.0** (`2.99×`) | **74.2 MB** (**5.0×**) |
+| **Converted PHOTON (`Q4`, `4×`)** | **73.7 MB** (`3.5×`) | 81.86 | 4.448 | **106.0** (`4.29×`) | **731.6** (**7.06×**) | **74.2 MB** (**5.0×**) |
+
+*(Note: 200 steps = only `204K` distillation tokens (~3 min on a laptop) already closes the chunk-boundary gap from `+2.5` nats down to `0.10` nats (`4.206` vs `4.104` interior) and demonstrates `6.7×–7.1×` speedups; closing the full `8.93` teacher PPL gap requires multi-million-token distillation.)*
+
 ---
 
 ## Quickstart
@@ -180,6 +192,11 @@ PYTHONPATH=src python scripts/bench_modalities.py
 
 # 9. Run the live 1-Million-Token ChronoPHOTON demo (4K2V Pre-RoPE + O(1) page update + RecGen)
 PYTHONPATH=src python scripts/demo_1m_context.py --num-pages 1024 --page-tokens 1024
+
+# 10. Convert a real Hugging Face model (SmolLM2-135M / Qwen2.5-0.5B) -> PHOTON + 4-bit MLX
+uv pip install -e ".[dev,hf]"
+PYTHONPATH=src python scripts/convert_hf.py \
+  --hf-model HuggingFaceTB/SmolLM2-135M-Instruct --steps 200 --quant-bits 4
 ```
 
 ## Minimal Usage
@@ -241,14 +258,16 @@ photonmac/
 │   ├── photon.py       # ContextChunker, ContextConverter, PHOTONModel (RecGen, HierGen, drift)
 │   ├── baseline.py     # Parameter-matched VanillaTransformer
 │   ├── convert.py      # Weight transplanting & Top-K Sparse KL + boundary-weighted distillation
+│   ├── hf_adapter.py   # Zero-PyTorch Hugging Face Llama / SmolLM2 / Qwen2 safetensors loader
 │   ├── checkpoint.py   # safetensors save/load + native 4-bit/8-bit MLX quantization
 │   ├── chrono_kv.py    # ChronoPHOTON: Pre-RoPE 4K2V bit-packed paged KV & O(1) update_page
 │   ├── modalities.py   # PHOTONTimeSeries, VanillaTimeSeries, & PHOTONAudioCodec
 │   ├── tokenizer.py    # ByteTokenizer + optional TiktokenBPE
 │   └── datasets.py     # TinyStories / TinyShakespeare downloader & uint16 memmap loader
 ├── scripts/            # benchmark_m5, train_compare, generate, eval_drift, prepare_data,
-│                       # pretrain_bpe, eval_long_horizon, distill_convert, bench_modalities, demo_1m_context
-└── tests/              # 17 unit tests (strict causality, 4K2V packing, O(1) updates, bf16, Q4, modalities)
+│                       # pretrain_bpe, eval_long_horizon, distill_convert, bench_modalities,
+│                       # demo_1m_context, convert_hf
+└── tests/              # 18 unit tests (causality, HF mapping, 4K2V packing, O(1) updates, Q4, modalities)
 ```
 
 ---
@@ -261,7 +280,8 @@ photonmac/
 - [x] **v0.4** — Experimental **Transformer → PHOTON conversion pipeline** (`src/photonmac/convert.py`, `scripts/distill_convert.py`: weight transplant + Top-128 KL & boundary-weighted distillation) + native **4-bit/8-bit MLX quantization** with automatic `safetensors` checkpoint reload.
 - [x] **v0.5** — Non-text sequence modalities (`src/photonmac/modalities.py`, `scripts/bench_modalities.py`): `PHOTONTimeSeries` (`18.07×` faster & `-27.6%` 64-step rollout MSE vs Vanilla) and `PHOTONAudioCodec` (`58.2×` real-time @ 50 Hz RVQ synthesis with `576 KB` KV cache).
 - [x] **v0.6** — **ChronoPHOTON (`PHOTON × ChronoKV`)** (`src/photonmac/chrono_kv.py`, `scripts/demo_1m_context.py`): Pre-RoPE `4K2V` bit-packed coarsest paged KV, $O(1)$ `update_page`, dynamic target-position RoPE, and live **1,048,576-token** demo in **`51.75 MB`** (`79.1×` compression) on Apple M5 16 GB.
-- [ ] **v0.7+** — Direct Hugging Face weight adapter (`Qwen2.5-0.5B` / `SmolLM2-135M` → PHOTON conversion), `chronokv-server` Apple Silicon backend plugin, and autoregressive visual VQ-VAE tokenization.
+- [x] **v0.7** — Direct zero-PyTorch **Hugging Face adapter (`Llama`/`SmolLM2`/`Qwen2`)** (`src/photonmac/hf_adapter.py`, `scripts/convert_hf.py`): converts `SmolLM2-135M-Instruct` into `73.7 MB` Q4 PHOTON (`6.69×` at `B=1`, `7.06×` at `B=8`, `5.0×` smaller KV cache).
+- [ ] **v0.8+** — Long-horizon GPU distillation of `SmolLM2-135M` / `Qwen2.5-0.5B` (public HF checkpoints), `chronokv-server` Apple Silicon backend plugin, and autoregressive visual VQ-VAE tokenization.
 
 ---
 

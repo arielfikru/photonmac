@@ -60,9 +60,14 @@ def _round_multiple(x: float, mult: int = 64) -> int:
 class SwiGLU(nn.Module):
     """LLaMA-style SwiGLU feed-forward network."""
 
-    def __init__(self, dim: int, ffn_mult: float = 8.0 / 3.0) -> None:
+    def __init__(
+        self,
+        dim: int,
+        ffn_mult: float = 8.0 / 3.0,
+        hidden_dim: Optional[int] = None,
+    ) -> None:
         super().__init__()
-        hidden = _round_multiple(dim * ffn_mult, 64)
+        hidden = hidden_dim if hidden_dim is not None else _round_multiple(dim * ffn_mult, 64)
         self.w_gate = nn.Linear(dim, hidden, bias=False)
         self.w_up = nn.Linear(dim, hidden, bias=False)
         self.w_down = nn.Linear(hidden, dim, bias=False)
@@ -80,6 +85,7 @@ class CausalSelfAttention(nn.Module):
         num_heads: int,
         num_kv_heads: int,
         rope_theta: float = 10000.0,
+        attention_bias: bool = False,
     ) -> None:
         super().__init__()
         self.dim = dim
@@ -88,9 +94,9 @@ class CausalSelfAttention(nn.Module):
         self.head_dim = dim // num_heads
         self.scale = self.head_dim**-0.5
 
-        self.q_proj = nn.Linear(dim, num_heads * self.head_dim, bias=False)
-        self.k_proj = nn.Linear(dim, num_kv_heads * self.head_dim, bias=False)
-        self.v_proj = nn.Linear(dim, num_kv_heads * self.head_dim, bias=False)
+        self.q_proj = nn.Linear(dim, num_heads * self.head_dim, bias=attention_bias)
+        self.k_proj = nn.Linear(dim, num_kv_heads * self.head_dim, bias=attention_bias)
+        self.v_proj = nn.Linear(dim, num_kv_heads * self.head_dim, bias=attention_bias)
         self.o_proj = nn.Linear(num_heads * self.head_dim, dim, bias=False)
         self.rope = nn.RoPE(self.head_dim, traditional=False, base=rope_theta)
 
@@ -151,17 +157,21 @@ class TransformerBlock(nn.Module):
         num_kv_heads: int,
         ffn_mult: float = 8.0 / 3.0,
         rope_theta: float = 10000.0,
+        hidden_dim: Optional[int] = None,
+        rms_norm_eps: float = 1e-5,
+        attention_bias: bool = False,
     ) -> None:
         super().__init__()
-        self.attn_norm = nn.RMSNorm(dim)
+        self.attn_norm = nn.RMSNorm(dim, eps=rms_norm_eps)
         self.attn = CausalSelfAttention(
             dim=dim,
             num_heads=num_heads,
             num_kv_heads=num_kv_heads,
             rope_theta=rope_theta,
+            attention_bias=attention_bias,
         )
-        self.ffn_norm = nn.RMSNorm(dim)
-        self.ffn = SwiGLU(dim=dim, ffn_mult=ffn_mult)
+        self.ffn_norm = nn.RMSNorm(dim, eps=rms_norm_eps)
+        self.ffn = SwiGLU(dim=dim, ffn_mult=ffn_mult, hidden_dim=hidden_dim)
 
     def __call__(
         self,
@@ -192,6 +202,9 @@ class CausalTransformerStack(nn.Module):
         num_kv_heads: int,
         ffn_mult: float = 8.0 / 3.0,
         rope_theta: float = 10000.0,
+        hidden_dim: Optional[int] = None,
+        rms_norm_eps: float = 1e-5,
+        attention_bias: bool = False,
     ) -> None:
         super().__init__()
         self.layers = [
@@ -201,10 +214,13 @@ class CausalTransformerStack(nn.Module):
                 num_kv_heads=num_kv_heads,
                 ffn_mult=ffn_mult,
                 rope_theta=rope_theta,
+                hidden_dim=hidden_dim,
+                rms_norm_eps=rms_norm_eps,
+                attention_bias=attention_bias,
             )
             for _ in range(num_layers)
         ]
-        self.norm = nn.RMSNorm(dim)
+        self.norm = nn.RMSNorm(dim, eps=rms_norm_eps)
 
     def make_cache(self, step: int = 256) -> List[KVCache]:
         return [KVCache(step=step) for _ in self.layers]

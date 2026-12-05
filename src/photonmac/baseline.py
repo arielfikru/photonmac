@@ -26,6 +26,9 @@ class VanillaTransformer(nn.Module):
             num_kv_heads=config.num_kv_heads,
             ffn_mult=config.ffn_mult,
             rope_theta=config.rope_theta,
+            hidden_dim=config.intermediate_size,
+            rms_norm_eps=config.rms_norm_eps,
+            attention_bias=config.attention_bias,
         )
         if not config.tie_word_embeddings:
             self.lm_head = nn.Linear(config.dim, config.vocab_size, bias=False)
